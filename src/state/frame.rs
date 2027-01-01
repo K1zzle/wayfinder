@@ -194,7 +194,7 @@ impl AtlasState {
         let prefs = self.settings.clone();
         let has_world = self.source.is_some();
 
-        if has_world && keys::pressed(host, keys::ACT_OPEN_CHART) {
+        if has_world && keys::pressed(host, &mut self.key_state, keys::ACT_OPEN_CHART) {
             if !self.has_map_item(&*host) {
                 let msg = crate::i18n::tr(
                     host,
@@ -220,7 +220,7 @@ impl AtlasState {
                 host.mod_screen_open(MOD_SCREEN_ID);
             }
         }
-        if has_world && keys::pressed(host, keys::ACT_PIN_BROWSER) {
+        if has_world && keys::pressed(host, &mut self.key_state, keys::ACT_PIN_BROWSER) {
             self.ensure_pins(host);
             self.refresh_paired_pins(host);
             self.screen_mode = ScreenMode::Waypoints;
@@ -229,7 +229,7 @@ impl AtlasState {
             host.mod_screen_open(MOD_SCREEN_ID);
         }
         if has_world
-            && keys::pressed(host, keys::ACT_DROP_PIN)
+            && keys::pressed(host, &mut self.key_state, keys::ACT_DROP_PIN)
             && let Some(track) = self.capture.player
         {
             let pos = [
@@ -253,20 +253,20 @@ impl AtlasState {
             self.map_view.context_menu = None;
             host.mod_screen_open(MOD_SCREEN_ID);
         }
-        if keys::pressed(host, keys::ACT_OPEN_PREFS) {
+        if keys::pressed(host, &mut self.key_state, keys::ACT_OPEN_PREFS) {
             host.open_mod_settings(crate::MOD_ID);
         }
         let min_zoom = if prefs.hud_wide_zoom { 0.5 } else { 1.0 };
-        if keys::pressed(host, keys::ACT_ZOOM_CLOSER) {
+        if keys::pressed(host, &mut self.key_state, keys::ACT_ZOOM_CLOSER) {
             let target = (prefs.hud_zoom + 0.25).clamp(min_zoom, 6.0);
             self.write_setting(host, "hud.magnification", &format!("{target:.2}"));
         }
-        if keys::pressed(host, keys::ACT_ZOOM_WIDER) {
+        if keys::pressed(host, &mut self.key_state, keys::ACT_ZOOM_WIDER) {
             let target = (prefs.hud_zoom - 0.25).clamp(min_zoom, 6.0);
             self.write_setting(host, "hud.magnification", &format!("{target:.2}"));
         }
         if self.settings.hud_latch_expanded {
-            if keys::pressed(host, keys::ACT_EXPAND_HUD) {
+            if keys::pressed(host, &mut self.key_state, keys::ACT_EXPAND_HUD) {
                 self.minimap_enlarged = !self.minimap_enlarged;
             }
         } else {
@@ -275,7 +275,7 @@ impl AtlasState {
                 self.minimap_enlarged = down;
             }
         }
-        if keys::pressed(host, keys::ACT_FLIP_HUD) {
+        if keys::pressed(host, &mut self.key_state, keys::ACT_FLIP_HUD) {
             let next = !prefs.hud_visible;
             self.write_setting(host, "hud.visible", if next { "true" } else { "false" });
             let state = on_off_label(&*host, next);
@@ -283,7 +283,7 @@ impl AtlasState {
                 crate::i18n::tr_args(&*host, "wayfinder.action.minimap", "Minimap: {0}", &[&state]);
             let _ = host.show_action_bar(mod_api::Text::literal(text));
         }
-        if keys::pressed(host, keys::ACT_FLIP_PINS) {
+        if keys::pressed(host, &mut self.key_state, keys::ACT_FLIP_PINS) {
             let next = !prefs.pins_active;
             self.write_setting(host, "pins.active", if next { "true" } else { "false" });
             let state = on_off_label(&*host, next);
@@ -291,7 +291,7 @@ impl AtlasState {
                 crate::i18n::tr_args(&*host, "wayfinder.action.waypoints", "Pins: {0}", &[&state]);
             let _ = host.show_action_bar(mod_api::Text::literal(text));
         }
-        if keys::pressed(host, keys::ACT_FLIP_RADAR) {
+        if keys::pressed(host, &mut self.key_state, keys::ACT_FLIP_RADAR) {
             let next = !prefs.hud_draw_entities;
             self.write_setting(
                 host,
@@ -303,7 +303,7 @@ impl AtlasState {
                 crate::i18n::tr_args(&*host, "wayfinder.action.radar", "Radar: {0}", &[&state]);
             let _ = host.show_action_bar(mod_api::Text::literal(text));
         }
-        if keys::pressed(host, keys::ACT_FLIP_CHUNKS) {
+        if keys::pressed(host, &mut self.key_state, keys::ACT_FLIP_CHUNKS) {
             let next = !prefs.hud_chunks;
             self.write_setting(host, "hud.show_chunks", if next { "true" } else { "false" });
             let state = on_off_label(&*host, next);
@@ -315,7 +315,7 @@ impl AtlasState {
             );
             let _ = host.show_action_bar(mod_api::Text::literal(text));
         }
-        if keys::pressed(host, keys::ACT_FLIP_SLIME) {
+        if keys::pressed(host, &mut self.key_state, keys::ACT_FLIP_SLIME) {
             let next = !prefs.hud_slime;
             self.write_setting(host, "hud.show_slime", if next { "true" } else { "false" });
             let state = on_off_label(&*host, next);
@@ -327,7 +327,7 @@ impl AtlasState {
             );
             let _ = host.show_action_bar(mod_api::Text::literal(text));
         }
-        if keys::pressed(host, keys::ACT_CYCLE_LIGHT) {
+        if keys::pressed(host, &mut self.key_state, keys::ACT_CYCLE_LIGHT) {
             let next = (prefs.hud_light_tint_mode + 1) % 4;
             self.write_setting(host, "hud.light_tint_mode", &next.to_string());
             let state = match next {
@@ -344,7 +344,7 @@ impl AtlasState {
             );
             let _ = host.show_action_bar(mod_api::Text::literal(text));
         }
-        if has_world && keys::pressed(host, keys::ACT_CYCLE_CAVE) && self.settings.cave_enabled {
+        if has_world && keys::pressed(host, &mut self.key_state, keys::ACT_CYCLE_CAVE) && self.settings.cave_enabled {
             self.cycle_cave_mode(host);
             let mode = match self.dim_config.cave_mode_type {
                 0 => crate::i18n::tr(host, "wayfinder.action.cave_off", "OFF"),
@@ -360,7 +360,7 @@ impl AtlasState {
             let _ = host.show_action_bar(mod_api::Text::literal(text));
         }
         if has_world
-            && keys::pressed(host, keys::ACT_NEXT_GROUP)
+            && keys::pressed(host, &mut self.key_state, keys::ACT_NEXT_GROUP)
             && self.pin_archive.groups.len() > 1
         {
             let idx = self.pin_archive.active_group_index();
@@ -379,7 +379,7 @@ impl AtlasState {
             );
             let _ = host.show_action_bar(mod_api::Text::literal(text));
         }
-        if has_world && keys::pressed(host, keys::ACT_SAVE_PNG) {
+        if has_world && keys::pressed(host, &mut self.key_state, keys::ACT_SAVE_PNG) {
             if self.export_job.is_some() {
                 let text = crate::i18n::tr(
                     host,
@@ -394,7 +394,7 @@ impl AtlasState {
             }
         }
         if has_world
-            && keys::pressed(host, keys::ACT_QUICK_PIN)
+            && keys::pressed(host, &mut self.key_state, keys::ACT_QUICK_PIN)
             && let Some(track) = self.capture.player
         {
             let pos = [
@@ -465,6 +465,9 @@ impl AtlasState {
                     self.set_error(error);
                 }
             }
+            // The worker is done (or cancelled); release its private store/cache.
+            self.export_bake.clear();
+            self.export_store.reset();
         }
         if self.settings_dirty {
             self.refresh_settings(host);
@@ -475,6 +478,9 @@ impl AtlasState {
         self.waypoint_ui.forget_expired();
 
         if self.source.is_none() {
+            return;
+        }
+        if !self.check_singleplayer_world_identity(host) {
             return;
         }
 
@@ -769,15 +775,19 @@ impl AtlasState {
             self.map_view.zoom_anchor = None;
         }
 
-        if screen_id != Some(MOD_SCREEN_ID) && self.map_view.dragging.is_some() {
+        if (screen_id != Some(MOD_SCREEN_ID) || self.screen_mode != ScreenMode::Map)
+            && self.map_view.dragging.is_some()
+        {
             self.map_view.dragging = None;
             self.map_view.drag_moved = false;
+            self.map_view.drag_accum = [0.0, 0.0];
         }
 
         let [gw, gh] = gui_size(&*host);
         let map_allowed = self.has_map_item(&*host);
-        let map_active = on_map_screen && self.source.is_some() && map_allowed;
-        let hud_visible = minimap::hud_visible(&*host, self);
+        let map_active =
+            on_map_screen && self.source.is_some() && !self.world_check_pending && map_allowed;
+        let hud_visible = !self.world_check_pending && minimap::hud_visible(&*host, self);
 
         let map_tex_opts = if map_active {
             let mut opts = self.map_options(gw, gh);

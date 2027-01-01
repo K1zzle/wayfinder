@@ -143,6 +143,7 @@ impl Hooks for Atlas {
             state.map_bake.clear();
             state.minimap_bake.clear();
             state.viewed_bake.clear();
+            state.export_bake.clear();
             state.far_terrain.clear();
             state.far_map_ready = false;
             state.far_minimap_ready = false;

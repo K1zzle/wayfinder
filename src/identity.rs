@@ -131,6 +131,8 @@ impl WorldSource {
 }
 
 /// Folder name of a dimension (`overworld`, `the_nether`, `the_end`, `<ns>__<path>`).
+/// The combined name is capped below the usual 255-byte filename limit; pathological long
+/// dimension ids get a hash suffix instead of failing every write on the filesystem.
 pub fn dimension_folder(dimension: &str) -> String {
     match dimension {
         "minecraft:overworld" => "overworld".to_owned(),
@@ -140,9 +142,35 @@ pub fn dimension_folder(dimension: &str) -> String {
             let (ns, path) = other.split_once(':').unwrap_or(("minecraft", other));
             let ns = sanitize_component(&escape_dim_component(ns));
             let path = sanitize_component(&escape_dim_component(path).replace('/', "~"));
-            format!("{ns}__{path}")
+            let folder = format!("{ns}__{path}");
+            cap_folder_name(&folder, other)
         }
     }
+}
+
+const MAX_FOLDER_BYTES: usize = 128;
+
+fn stable_hash(text: &str) -> u32 {
+    let mut hash: u32 = 0x811C_9DC5;
+    for byte in text.bytes() {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Truncate an over-long folder name on a UTF-8 boundary and append a stable hash of the
+/// original dimension id so distinct long ids do not collapse onto the same directory.
+fn cap_folder_name(name: &str, original: &str) -> String {
+    if name.len() <= MAX_FOLDER_BYTES {
+        return name.to_owned();
+    }
+    let suffix = format!("~{:08x}", stable_hash(original));
+    let mut end = MAX_FOLDER_BYTES - suffix.len();
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &name[..end])
 }
 
 fn escape_dim_component(raw: &str) -> String {
@@ -257,6 +285,57 @@ pub fn region_path(source: &str, dim: &str, map_id: &str, layer: i32, rx: i32, r
     }
 }
 
+/// Persistent singleplayer world fingerprint stored at `worlds/<base_folder>/source.json`
+/// so a deleted-and-recreated world that reuses the same save folder name gets a fresh map
+/// archive instead of merging with the old world's tiles.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SourceMeta {
+    pub generation: u32,
+    pub max_game_time: Option<i64>,
+    pub overworld_spawn: Option<[i32; 3]>,
+}
+
+/// Returns `true` when the currently loaded singleplayer world looks like a brand new world
+/// created in a previously used save folder.
+pub fn looks_like_replaced_world(
+    prev_max_game_time: Option<i64>,
+    prev_spawn: Option<[i32; 3]>,
+    cur_game_time: i64,
+    cur_spawn: Option<[i32; 3]>,
+) -> bool {
+    let Some(prev_time) = prev_max_game_time else {
+        return false;
+    };
+    if cur_game_time <= 0 || cur_game_time >= prev_time {
+        return false;
+    }
+    if let (Some(ps), Some(cs)) = (prev_spawn, cur_spawn)
+        && ps != cs
+    {
+        return true;
+    }
+    // Without a spawn change, require a clear drop (> 10 s of ticks) so normal crash recovery
+    // never splits an existing map.
+    prev_time - cur_game_time > 200
+}
+
+/// Folder name for a given generation of a singleplayer world source.
+/// Generation 0 keeps the original base folder for full backwards compatibility; later
+/// generations live in a nested subfolder so they can never collide with a real save folder
+/// whose own name happens to end in `__gN`.
+pub fn source_folder_for_generation(base_folder: &str, generation: u32) -> String {
+    if generation == 0 {
+        base_folder.to_owned()
+    } else {
+        format!("{base_folder}/__g{generation}")
+    }
+}
+
+pub fn source_meta_path(base_folder: &str) -> String {
+    format!("worlds/{base_folder}/source.json")
+}
+
 pub fn dimension_config_path(source: &str, dim: &str) -> String {
     format!("worlds/{source}/{dim}/dimension.json")
 }
@@ -366,6 +445,7 @@ mod tests {
         assert!(cave.contains("/caves/2/"));
         assert!(mod_api::ConfigPath::new(&cave).is_ok());
         for path in [
+            source_meta_path("local_World"),
             dimension_config_path("S", "overworld"),
             map_meta_path("S", "overworld", "default"),
             pins_path("S", "default", "overworld"),
@@ -373,6 +453,50 @@ mod tests {
         ] {
             assert!(mod_api::ConfigPath::new(&path).is_ok(), "{path}");
         }
+    }
+
+    #[test]
+    fn source_generation_and_replacement_detection() {
+        assert_eq!(source_folder_for_generation("local_New World", 0), "local_New World");
+        assert_eq!(
+            source_folder_for_generation("local_New World", 2),
+            "local_New World/__g2"
+        );
+        assert!(mod_api::ConfigPath::new(&source_folder_for_generation("local_New World", 2)).is_ok());
+        // A real save named like an old flat generation suffix can never collide with a
+        // generated archive folder.
+        assert_ne!(
+            source_folder_for_generation("local_Camp__g1", 0),
+            source_folder_for_generation("local_Camp", 1)
+        );
+
+        // No prior fingerprint -> never rotates.
+        assert!(!looks_like_replaced_world(None, None, 10, Some([0, 64, 0])));
+        // Zero game_time (not yet synced) -> wait.
+        assert!(!looks_like_replaced_world(Some(5000), Some([0, 64, 0]), 0, Some([100, 70, 100])));
+        // Normal progression -> same world.
+        assert!(!looks_like_replaced_world(Some(5000), Some([0, 64, 0]), 5200, Some([0, 64, 0])));
+        // /setworldspawn without time rewind -> same world.
+        assert!(!looks_like_replaced_world(Some(5000), Some([0, 64, 0]), 5200, Some([99, 70, 99])));
+        // Small crash rollback with same spawn -> keep same map.
+        assert!(!looks_like_replaced_world(Some(5000), Some([0, 64, 0]), 4900, Some([0, 64, 0])));
+        // Spawn changed AND time went backwards -> definitely replaced.
+        assert!(looks_like_replaced_world(Some(5000), Some([0, 64, 0]), 4950, Some([120, 68, -40])));
+        // Same seed recreated (same spawn) with large time drop -> replaced.
+        assert!(looks_like_replaced_world(Some(5000), Some([0, 64, 0]), 40, Some([0, 64, 0])));
+        // No spawn known, large time drop -> replaced.
+        assert!(looks_like_replaced_world(Some(5000), None, 40, None));
+    }
+
+    #[test]
+    fn dimension_folders_stay_within_filesystem_component_limits() {
+        let long = format!("mymod:{}", "segment/".repeat(30));
+        let folder = dimension_folder(&long);
+        assert!(folder.len() <= 128, "folder length {}", folder.len());
+        assert!(mod_api::ConfigPath::new(&folder).is_ok());
+        let other = format!("mymod:{}", "segment/".repeat(29) + "other/");
+        assert_ne!(dimension_folder(&long), dimension_folder(&other));
+        assert!(dimension_folder("mymod:path_with_under_scores").starts_with("mymod__"));
     }
 
     #[test]

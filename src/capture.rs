@@ -449,10 +449,18 @@ impl Capture {
     }
 
     pub fn update_player(&mut self, host: &dyn ClientHost) -> Option<PlayerTrack> {
-        let player = host.local_player()?;
+        let Some(player) = host.local_player() else {
+            // No local player: drop the stale track so radar/HUD/capture do not keep using
+            // the last known position.
+            self.player = None;
+            return None;
+        };
         let entity = player.entity();
         let cam = host.camera_entity().unwrap_or(entity);
-        let pos = cam.position(host).or_else(|| entity.position(host))?;
+        let Some(pos) = cam.position(host).or_else(|| entity.position(host)) else {
+            self.player = None;
+            return None;
+        };
         let rotation = cam
             .rotation(host)
             .or_else(|| entity.rotation(host))
@@ -932,6 +940,7 @@ fn push_coalesced_layer(stack: &mut OverlayLayers, name: Arc<str>, kind: u8, lig
     }
     if let Some(last) = stack.last_mut()
         && last.1 == kind
+        && last.0.as_ref() == name.as_ref()
     {
         last.3 = last.3.saturating_add(1);
         return;
@@ -947,7 +956,10 @@ fn build_overlay_layers(
 ) -> Vec<OverlayLayer> {
     let mut out = Vec::with_capacity(stack.len());
     for (sname, kind, light, depth) in stack.into_iter().rev() {
-        let sidx = region.intern_block(&sname);
+        let Some(sidx) = region.intern_block(&sname) else {
+            // Palette is full: drop the layer rather than aliasing another state onto it.
+            continue;
+        };
         out.push(OverlayLayer {
             state: sidx,
             kind,
@@ -1330,12 +1342,16 @@ fn scan_surface_chunk(
                 tile.set(x, z, Cell::UNKNOWN);
                 continue;
             }
-            let state_idx = p
-                .state
-                .as_deref()
-                .map(|s| region.intern_block(s))
-                .unwrap_or(0);
-            let biome_idx = region.intern_biome(&p.biome);
+            let state_idx = match p.state.as_deref() {
+                Some(s) => match region.intern_block(s) {
+                    Some(id) => id,
+                    None => continue,
+                },
+                None => 0,
+            };
+            let Some(biome_idx) = region.intern_biome(&p.biome) else {
+                continue;
+            };
             let mut cell = Cell::new(state_idx, biome_idx, p.height, p.light)
                 .with_block_light(p.block_light)
                 .with_sky_light(p.sky_light)
@@ -1497,17 +1513,23 @@ fn scan_cave_chunk(
     };
     let full_cave = layer == FULL_CAVE_LAYER;
     let max_top = max_y.saturating_sub(1).max(min_y);
+    // Scan windows are canonical per band so tiles written at different times never mix
+    // different ceilings: always start at the band's top and capture the deepest window the
+    // depth setting can ask for. Rendering clips the result to the active depth.
+    const CAVE_SCAN_MAX_DEPTH: i32 = 64;
     let top_y = if full_cave {
         max_top
     } else {
-        layer.clamp(min_y, max_top)
+        let (_, band_top) =
+            crate::model::coords::cave_band_bounds(crate::model::coords::cave_layer_key(layer));
+        band_top.clamp(min_y, max_top)
     };
     let low_y = if full_cave {
         min_y
     } else {
         top_y
             .saturating_add(1)
-            .saturating_sub(cave_depth.max(1) as i32)
+            .saturating_sub(CAVE_SCAN_MAX_DEPTH)
             .max(min_y)
     };
     let top_sec = top_y.div_euclid(16);
@@ -1764,7 +1786,7 @@ fn scan_cave_chunk(
         cz,
         move |region| {
             let mut tile = Tile::unknown();
-            tile.written_cave_start = layer;
+            tile.written_cave_start = top_y;
             tile.written_cave_depth = cave_depth;
             for (i, p) in prepared.into_iter().enumerate() {
                 let x = i % 16;
@@ -1773,12 +1795,16 @@ fn scan_cave_chunk(
                     tile.set(x, z, Cell::UNKNOWN);
                     continue;
                 }
-                let state_idx = p
-                    .state
-                    .as_deref()
-                    .map(|s| region.intern_block(s))
-                    .unwrap_or(0);
-                let biome_idx = region.intern_biome(&p.biome);
+                let state_idx = match p.state.as_deref() {
+                    Some(s) => match region.intern_block(s) {
+                        Some(id) => id,
+                        None => continue,
+                    },
+                    None => 0,
+                };
+                let Some(biome_idx) = region.intern_biome(&p.biome) else {
+                    continue;
+                };
                 let mut cell = Cell::new(state_idx, biome_idx, p.height, p.light)
                     .with_block_light(p.block_light)
                     .with_sky_light(p.sky_light)
@@ -1915,5 +1941,33 @@ mod tests {
         assert_eq!(s.step(false, false, false), CaveStep::Skip); // roof
         assert_eq!(s.step(false, false, true), CaveStep::Skip); // torch / air-like invisible opens space
         assert_eq!(s.step(false, false, false), CaveStep::HitFloor);
+    }
+
+    #[test]
+    fn overlay_coalescing_keeps_distinct_states() {
+        let mut stack: OverlayLayers = Vec::new();
+        push_coalesced_layer(
+            &mut stack,
+            Arc::from("minecraft:red_stained_glass"),
+            OVERLAY_STAINED_GLASS,
+            14,
+        );
+        push_coalesced_layer(
+            &mut stack,
+            Arc::from("minecraft:blue_stained_glass"),
+            OVERLAY_STAINED_GLASS,
+            14,
+        );
+        assert_eq!(stack.len(), 2);
+        assert_eq!(stack[0].3, 1);
+        assert_eq!(stack[1].3, 1);
+        push_coalesced_layer(
+            &mut stack,
+            Arc::from("minecraft:blue_stained_glass"),
+            OVERLAY_STAINED_GLASS,
+            14,
+        );
+        assert_eq!(stack.len(), 2);
+        assert_eq!(stack[1].3, 2);
     }
 }

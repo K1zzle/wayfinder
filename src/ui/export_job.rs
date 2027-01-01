@@ -5,6 +5,10 @@ use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{self, Receiver, SyncSender};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
@@ -16,7 +20,9 @@ use crate::render::compose::ComposeOptions;
 use crate::state::AtlasState;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::{disk_region_bounds, encode_png, unique_export_name, write_atomic};
+use super::{
+    disk_region_bounds, encode_png_cancellable, unique_export_name, write_atomic,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 const STRIP_H_SMALL: u32 = 128;
@@ -30,16 +36,44 @@ const LOAD_BUDGET: usize = 4;
 const LOAD_TIME_BUDGET: Duration = Duration::from_micros(1500);
 #[cfg(not(target_arch = "wasm32"))]
 const WORK_BUDGET: Duration = Duration::from_millis(2);
+/// Largest single image side; bounds both GPU-free pixel buffers (RGBA + filtered copy).
+#[cfg(not(target_arch = "wasm32"))]
+const SINGLE_MAX_SIDE: f64 = 2048.0;
+#[cfg(not(target_arch = "wasm32"))]
+const TILE_SIDE: i64 = 2048;
+/// Full-resolution tiling covers spans up to this many blocks; larger maps are downscaled.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_TILED_SPAN: i64 = TILE_SIDE * 8;
+/// Above this span the export is refused instead of risking extreme preload/CPU work.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_EXPORT_SPAN: f64 = 4_000_000.0;
+
+/// Conservative upper bound on the number of 512-block regions intersecting a strip of `px`
+/// pixels at `bpp` blocks per pixel (includes the 16-block sampling margin).
+#[cfg(not(target_arch = "wasm32"))]
+fn region_span_for_pixels(px: u32, bpp: f64) -> usize {
+    let blocks = px as f64 * bpp + 34.0;
+    (blocks / 512.0).floor() as usize + 2
+}
 
 pub struct PendingExport {
-    #[cfg(not(target_arch = "wasm32"))]
-    live_view: bool,
     #[cfg(not(target_arch = "wasm32"))]
     region_cap: usize,
     #[cfg(not(target_arch = "wasm32"))]
     sub_rgba: Vec<u8>,
     #[cfg(not(target_arch = "wasm32"))]
     state: State,
+    #[cfg(not(target_arch = "wasm32"))]
+    cancel: Arc<AtomicBool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PendingExport {
+    fn drop(&mut self) {
+        // Dropping the job (map/world switch, shutdown) must stop the worker instead of
+        // letting it finish encoding and writing a stale export.
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 type ExportResult = Result<(u32, u32, String), String>;
@@ -63,6 +97,7 @@ struct ComposeJob {
     dir: PathBuf,
     err_dir_tmpl: String,
     err_write_tmpl: String,
+    cancel: Arc<AtomicBool>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -139,7 +174,6 @@ impl PendingExport {
                     match advance_tile(
                         host,
                         st,
-                        self.live_view,
                         self.region_cap,
                         tile,
                         &mut self.sub_rgba,
@@ -161,6 +195,7 @@ impl PendingExport {
                                     tile.spec.width,
                                     tile.spec.height,
                                     tile.rgba,
+                                    Arc::clone(&job.cancel),
                                 );
                                 self.state = State::Waiting(rx);
                                 return None;
@@ -214,7 +249,6 @@ fn poll_receiver(rx: &Receiver<ExportResult>, host: &dyn ClientHost) -> Option<E
 fn advance_tile(
     host: &dyn ClientHost,
     st: &mut AtlasState,
-    live_view: bool,
     region_cap: usize,
     tile: &mut TileWork,
     sub_rgba: &mut Vec<u8>,
@@ -236,7 +270,19 @@ fn advance_tile(
     } else {
         STRIP_H_SMALL
     };
-    let strip_sh = strip_cap.min(spec.height - *next_sy);
+    // Conservative bound on regions touched by `px` pixels; keeps the whole strip within
+    // `region_cap` so `preload_rect_with_budget` never truncates it and reports complete.
+    let rx_min = region_span_for_pixels(1, bpp).max(1);
+    let ry_limit = (region_cap / rx_min).max(1);
+    let sh_budget = ((ry_limit.saturating_sub(2)) as f64 * 512.0 - 34.0).max(0.0);
+    let sh_by_budget = (sh_budget / bpp.max(1e-9)).floor();
+    let remaining = spec.height - *next_sy;
+    let strip_sh = if sh_by_budget >= 1.0 {
+        strip_cap.min(remaining).min(sh_by_budget as u32)
+    } else {
+        1
+    };
+    let strip_sh = strip_sh.max(1).min(remaining);
     let strip_min_z = spec.world_min_z + (*next_sy as f64) * bpp;
     let strip_max_z = strip_min_z + (strip_sh as f64) * bpp;
     let clamp_i32 = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
@@ -248,11 +294,9 @@ fn advance_tile(
     )));
     let rz_span = (rz_max as i64 - rz_min as i64 + 1).max(1) as usize;
     let max_rx_per_chunk = (region_cap / rz_span).max(1) as i64;
-    let sub_w_blocks = (max_rx_per_chunk.saturating_mul(512) - 32).max(256) as f64;
-    let sub_w_px = ((sub_w_blocks / bpp).floor() as u32)
-        .max(16)
-        .min(spec.width);
-    let cw = sub_w_px.min(spec.width - *sub_sx);
+    let rx_budget = ((max_rx_per_chunk.saturating_sub(2) as f64) * 512.0 - 34.0).max(0.0);
+    let sub_w_px = ((rx_budget / bpp.max(1e-9)).floor() as u32).max(1);
+    let cw = sub_w_px.min((spec.width - *sub_sx).max(1));
     let sub_min_x = spec.world_min_x + (*sub_sx as f64) * bpp;
     let sub_max_x = sub_min_x + (cw as f64) * bpp;
     let mut sub_opts = spec.opts.clone();
@@ -268,11 +312,10 @@ fn advance_tile(
         clamp_i32(strip_min_z.floor() as i64 - 16),
         clamp_i32(strip_max_z.ceil() as i64 + 16),
     ];
-    let (store, baked) = if live_view {
-        (&mut st.store, &mut st.map_bake)
-    } else {
-        (&mut st.viewed_store, &mut st.viewed_bake)
-    };
+    // Export owns a dedicated store/cache so it never competes with the visible map for pins,
+    // eviction budget or baked-tile configuration.
+    let store = &mut st.export_store;
+    let baked = &mut st.export_bake;
     store.clear_pinned();
     let (complete, _) = store.preload_rect_with_budget(
         host,
@@ -319,6 +362,7 @@ fn spawn_single_worker(
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+    cancel: Arc<AtomicBool>,
 ) -> Receiver<ExportResult> {
     let (tx, rx) = mpsc::channel();
     let dir = dir.to_path_buf();
@@ -327,11 +371,24 @@ fn spawn_single_worker(
     let err_write_tmpl = err_write_tmpl.to_owned();
     std::thread::spawn(move || {
         let result = (|| -> ExportResult {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(String::new());
+            }
             std::fs::create_dir_all(&dir)
                 .map_err(|e| err_dir_tmpl.replace("{0}", &e.to_string()))?;
-            let png = encode_png(width, height, rgba);
+            let Some(png) = encode_png_cancellable(width, height, rgba, Some(&cancel)) else {
+                return Err(String::new());
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Err(String::new());
+            }
             let name = unique_export_name(&dir, &stem);
-            write_atomic(&dir.join(&name), &png).map_err(|e| err_write_tmpl.replace("{0}", &e))?;
+            let path = dir.join(&name);
+            write_atomic(&path, &png).map_err(|e| err_write_tmpl.replace("{0}", &e))?;
+            if cancel.load(Ordering::Relaxed) {
+                let _ = std::fs::remove_file(&path);
+                return Err(String::new());
+            }
             Ok((width, height, format!("screenshots/{name}")))
         })();
         let _ = tx.send(result);
@@ -348,6 +405,7 @@ fn spawn_tiled_worker(
     tiles_tmpl: String,
     total_w: u32,
     total_h: u32,
+    cancel: Arc<AtomicBool>,
 ) -> (SyncSender<TileMessage>, Receiver<ExportResult>) {
     let (tile_tx, tile_rx) = mpsc::sync_channel::<TileMessage>(1);
     let (done_tx, done_rx) = mpsc::channel();
@@ -357,13 +415,29 @@ fn spawn_tiled_worker(
                 .map_err(|e| err_dir_tmpl.replace("{0}", &e.to_string()))?;
             let mut tiles_written = 0u32;
             let mut last_name = String::new();
+            let mut written_paths: Vec<PathBuf> = Vec::new();
             for (tw, th, rgba, stem) in tile_rx {
-                let png = encode_png(tw, th, rgba);
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(png) = encode_png_cancellable(tw, th, rgba, Some(&cancel)) else {
+                    break;
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 let name = unique_export_name(&dir, &stem);
-                write_atomic(&dir.join(&name), &png)
-                    .map_err(|e| err_write_tmpl.replace("{0}", &e))?;
+                let path = dir.join(&name);
+                write_atomic(&path, &png).map_err(|e| err_write_tmpl.replace("{0}", &e))?;
+                written_paths.push(path);
                 last_name = format!("screenshots/{name}");
                 tiles_written += 1;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                for path in written_paths {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(String::new());
             }
             Ok((
                 total_w,
@@ -381,13 +455,13 @@ fn spawn_tiled_worker(
 /// Build the incremental export plan without composing pixels on the calling tick.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn start(host: &dyn ClientHost, st: &mut AtlasState) -> Result<PendingExport, String> {
-    if st.source.is_none() {
+    let Some(source_folder) = st.source.as_ref().map(|s| s.folder.clone()) else {
         return Err(crate::i18n::tr(
             host,
             "wayfinder.msg.export_empty",
             "No explored map data to export",
         ));
-    }
+    };
     let active_layer = st.active_map_layer(host);
     let storage_layer = crate::model::coords::cave_layer_key(active_layer);
     let disk_bounds = disk_region_bounds(host, st, storage_layer);
@@ -434,9 +508,14 @@ pub fn start(host: &dyn ClientHost, st: &mut AtlasState) -> Result<PendingExport
         "wayfinder.msg.exported_tiles",
         "{0} tiles (last: {1})",
     );
-    const SINGLE_MAX_SIDE: f64 = 8192.0;
-    const TILE_SIDE: i64 = 4096;
     let max_span = span_x.max(span_z);
+    if !max_span.is_finite() || max_span > MAX_EXPORT_SPAN {
+        return Err(crate::i18n::tr(
+            host,
+            "wayfinder.msg.export_too_large",
+            "Map is too large to export",
+        ));
+    }
     let dir = host.instance_dir().join("screenshots");
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -446,12 +525,22 @@ pub fn start(host: &dyn ClientHost, st: &mut AtlasState) -> Result<PendingExport
     let id_clean = crate::identity::sanitize_component(&export_map_id);
     let live_view = st.is_viewing_live_dimension();
     let region_cap = st.settings.region_budget.max(32);
+    let export_dim_folder = if live_view {
+        st.dim_folder.clone()
+    } else {
+        st.viewed_dim_folder.clone()
+    };
+    st.export_store
+        .configure(&source_folder, &export_dim_folder, &export_map_id);
+    st.export_store.max_loaded = st.settings.region_budget;
+    st.export_bake.clear();
+    let cancel = Arc::new(AtomicBool::new(false));
     let mut specs = VecDeque::new();
     let single;
     let mut worker_tx = None;
     let mut done_rx = None;
     let stem_prefix = format!("wayfinder_chart_{id_clean}_{stamp}");
-    if max_span > SINGLE_MAX_SIDE && max_span <= (TILE_SIDE * 4) as f64 {
+    if max_span > SINGLE_MAX_SIDE && max_span <= MAX_TILED_SPAN as f64 {
         single = false;
         let total_w = span_x.round() as u32;
         let total_h = span_z.round() as u32;
@@ -463,6 +552,7 @@ pub fn start(host: &dyn ClientHost, st: &mut AtlasState) -> Result<PendingExport
             tiles_tmpl,
             total_w,
             total_h,
+            Arc::clone(&cancel),
         );
         worker_tx = Some(tx);
         done_rx = Some(rx);
@@ -517,9 +607,9 @@ pub fn start(host: &dyn ClientHost, st: &mut AtlasState) -> Result<PendingExport
         });
     }
     Ok(PendingExport {
-        live_view,
         region_cap,
         sub_rgba: Vec::new(),
+        cancel: Arc::clone(&cancel),
         state: State::Compose(Box::new(ComposeJob {
             specs,
             current: None,
@@ -530,6 +620,59 @@ pub fn start(host: &dyn ClientHost, st: &mut AtlasState) -> Result<PendingExport
             dir,
             err_dir_tmpl,
             err_write_tmpl,
+            cancel,
         })),
     })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    fn plan_within_cap(bpp: f64, width: u32, region_cap: usize) -> (u32, u32) {
+        let strip_cap = if width >= 4096 {
+            STRIP_H_LARGE
+        } else if width >= 1024 {
+            STRIP_H_MEDIUM
+        } else {
+            STRIP_H_SMALL
+        };
+        let rx_min = region_span_for_pixels(1, bpp).max(1);
+        let ry_limit = (region_cap / rx_min).max(1);
+        let sh_budget = ((ry_limit.saturating_sub(2)) as f64 * 512.0 - 34.0).max(0.0);
+        let sh_by_budget = (sh_budget / bpp.max(1e-9)).floor();
+        let strip_sh = if sh_by_budget >= 1.0 {
+            strip_cap.min(sh_by_budget as u32)
+        } else {
+            1
+        };
+        let rz = region_span_for_pixels(strip_sh, bpp);
+        let max_rx = (region_cap / rz).max(1);
+        let rx_budget = ((max_rx.saturating_sub(2)) as f64 * 512.0 - 34.0).max(0.0);
+        let cw = ((rx_budget / bpp.max(1e-9)).floor() as u32).max(1);
+        (cw, strip_sh)
+    }
+
+    #[test]
+    fn strip_plan_keeps_preload_within_cap() {
+        for cap in [32usize, 64, 128, 256] {
+            for bpp in [1.0, 1.5, 8.0, 64.0, 488.0, 1953.125] {
+                let (cw, sh) = plan_within_cap(bpp, 2048, cap);
+                let total = region_span_for_pixels(cw, bpp) * region_span_for_pixels(sh, bpp);
+                assert!(
+                    total <= cap,
+                    "bpp={bpp} cap={cap} cw={cw} sh={sh} total={total}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn export_buffers_stay_bounded() {
+        let side = SINGLE_MAX_SIDE as u32;
+        assert!(side * side * 4 <= 32 * 1024 * 1024);
+        let max_bpp = MAX_EXPORT_SPAN / SINGLE_MAX_SIDE;
+        let span = region_span_for_pixels(1, max_bpp);
+        assert!(span * span <= 32, "span={span}");
+    }
 }

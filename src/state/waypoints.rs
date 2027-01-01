@@ -35,7 +35,7 @@ impl AtlasState {
             Some(f) => f,
             None => {
                 if let Some(bytes) = store::read_bytes(host, &path) {
-                    let backup_path = format!("{path}.corrupt");
+                    let backup_path = store::unique_backup_path(host, &path);
                     if store::write_bytes(host, &backup_path, &bytes).is_ok() {
                         let msg = crate::i18n::tr_args(
                             host,
@@ -87,6 +87,7 @@ impl AtlasState {
         let Some(source) = &self.source else {
             self.paired_pins = PinArchive::default();
             self.paired_dim_tag = None;
+            self.paired_dimension.clear();
             return;
         };
         let (paired_dim, ratio) = match self.dimension.as_str() {
@@ -96,6 +97,7 @@ impl AtlasState {
                 self.paired_pins = PinArchive::default();
                 self.paired_dim_tag = None;
                 self.paired_dim_scale_ratio = 1.0;
+                self.paired_dimension.clear();
                 return;
             }
         };
@@ -112,6 +114,7 @@ impl AtlasState {
         self.paired_pins = store::read_json(host, &path).unwrap_or_default();
         self.paired_dim_scale_ratio = ratio;
         self.paired_dim_tag = Some(identity::dimension_short_tag(paired_dim));
+        self.paired_dimension = paired_dim.to_owned();
         self.bump_pins_rev();
     }
 
@@ -484,50 +487,124 @@ impl AtlasState {
         let reach_sq = REACH_RADIUS * REACH_RADIUS;
         let mut any_dropped = false;
         let mut persistent_dropped = false;
-
+        // Removed pin indices per group, so UI references (selection, open editor, pending
+        // delete confirmation, context menu) can be remapped instead of being wiped.
+        let mut removed: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
         for group in &mut self.pin_archive.groups {
-            group.pins.retain(|pin| {
+            let old_pins = std::mem::take(&mut group.pins);
+            let mut kept = Vec::with_capacity(old_pins.len());
+            for (old_index, pin) in old_pins.into_iter().enumerate() {
                 let removable = match pin.kind {
                     PinKind::Ephemeral => true,
                     PinKind::Grave => prune_graves,
                     PinKind::Marker | PinKind::ExpiredGrave => false,
                 };
-                if !removable {
-                    return true;
+                let mut remove = false;
+                if removable {
+                    let origin_ms = if pin.kind == PinKind::Grave {
+                        respawn_ms.max(pin.created)
+                    } else {
+                        pin.created
+                    };
+                    let past_grace = origin_ms == 0 || now.saturating_sub(origin_ms) >= GRAVE_GRACE_MS;
+                    if past_grace {
+                        let de = (pin.pos[0] as f64 + 0.5) - player.pos[0];
+                        let dl = if pin.use_level {
+                            (pin.pos[1] as f64 + 0.5) - player.pos[1]
+                        } else {
+                            0.0
+                        };
+                        let ds = (pin.pos[2] as f64 + 0.5) - player.pos[2];
+                        remove = de * de + dl * dl + ds * ds < reach_sq;
+                    }
                 }
-                let origin_ms = if pin.kind == PinKind::Grave {
-                    respawn_ms.max(pin.created)
-                } else {
-                    pin.created
-                };
-                if origin_ms > 0 && now.saturating_sub(origin_ms) < GRAVE_GRACE_MS {
-                    return true;
-                }
-                let de = (pin.pos[0] as f64 + 0.5) - player.pos[0];
-                let dl = if pin.use_level {
-                    (pin.pos[1] as f64 + 0.5) - player.pos[1]
-                } else {
-                    0.0
-                };
-                let ds = (pin.pos[2] as f64 + 0.5) - player.pos[2];
-                let within = de * de + dl * dl + ds * ds < reach_sq;
-                if within {
+                if remove {
                     any_dropped = true;
                     if pin.kind != PinKind::Ephemeral {
                         persistent_dropped = true;
                     }
-                    false
+                    removed.entry(group.title.clone()).or_default().push(old_index);
                 } else {
-                    true
+                    kept.push(pin);
                 }
-            });
+            }
+            group.pins = kept;
         }
         if any_dropped {
             self.bump_pins_rev();
-            self.waypoint_ui.selected = None;
-            self.waypoint_ui.editing = None;
-            self.waypoint_ui.delete_armed = None;
+            let remap = |set: &str, index: usize| -> Option<usize> {
+                let gone = removed.get(set).map(Vec::as_slice).unwrap_or(&[]);
+                remap_pin_index(gone, index)
+            };
+            if let Some(selected) = self.waypoint_ui.selected {
+                let active = self.pin_archive.active_group.clone();
+                self.waypoint_ui.selected = remap(&active, selected);
+            }
+            let editing_action = self.waypoint_ui.editing.as_ref().and_then(|edit| {
+                edit.index.map(|index| (edit.set.clone(), remap(&edit.set, index)))
+            });
+            match editing_action {
+                Some((_, Some(new_index))) => {
+                    if let Some(edit) = self.waypoint_ui.editing.as_mut() {
+                        edit.index = Some(new_index);
+                    }
+                }
+                Some((_, None)) => {
+                    self.waypoint_ui.editing = None;
+                    self.waypoint_ui.select_all = false;
+                    self.waypoint_ui.cursor = 0;
+                }
+                None => {}
+            }
+            self.waypoint_ui.delete_armed = self.waypoint_ui.delete_armed.clone().and_then(
+                |(set, index)| remap(&set, index).map(|new_index| (set, new_index)),
+            );
+            let mut close_menu = false;
+            let mut new_target_index = None;
+            if let Some(menu) = self.map_view.context_menu.as_ref()
+                && let Some(target) = menu.waypoint_target.as_ref()
+                && !target.paired
+            {
+                match remap(&target.set, target.index) {
+                    Some(new_index) => new_target_index = Some(new_index),
+                    None => close_menu = true,
+                }
+            }
+            if close_menu {
+                self.map_view.context_menu = None;
+            } else if let Some(new_index) = new_target_index
+                && let Some(menu) = self.map_view.context_menu.as_mut()
+                && let Some(target) = menu.waypoint_target.as_mut()
+            {
+                target.index = new_index;
+            }
         }
         (any_dropped, persistent_dropped)
+    }
+}
+
+/// Maps an index into a pin list to its position after entries in `removed` were deleted.
+/// Returns `None` when the referenced pin itself was removed.
+fn remap_pin_index(removed: &[usize], index: usize) -> Option<usize> {
+    if removed.contains(&index) {
+        None
+    } else {
+        Some(index - removed.iter().filter(|&&r| r < index).count())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remap_pin_index;
+
+    #[test]
+    fn remap_pin_index_shifts_and_clears() {
+        assert_eq!(remap_pin_index(&[], 3), Some(3));
+        assert_eq!(remap_pin_index(&[1], 3), Some(2));
+        assert_eq!(remap_pin_index(&[0, 1, 2], 3), Some(0));
+        assert_eq!(remap_pin_index(&[2, 5], 4), Some(3));
+        assert_eq!(remap_pin_index(&[2], 2), None);
+        assert_eq!(remap_pin_index(&[0], 0), None);
     }
 }

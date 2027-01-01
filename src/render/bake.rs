@@ -526,6 +526,15 @@ fn bake_tile(
             if cell.unknown() {
                 continue;
             }
+            // Band tiles hold the canonical scan window; clip it to the active depth setting
+            // so changing the depth never mixes captured windows between chunks.
+            if let Some((bottom, top, full, _)) = cfg.cave
+                && !full
+                && ((cell.height as i32) < bottom.saturating_sub(1)
+                    || (cell.height as i32) > top)
+            {
+                continue;
+            }
             let Some(name) = region
                 .block_palette()
                 .get(cell.state as usize)

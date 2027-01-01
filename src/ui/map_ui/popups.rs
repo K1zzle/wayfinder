@@ -207,7 +207,11 @@ pub(super) fn draw_charts_modal(
                 0.0,
             );
         } else {
-            let label = format!("{} ({})", meta.name, meta.id);
+            let label = format!(
+                "{} ({})",
+                crate::ui::display_map_name(host, &meta.id, &meta.name),
+                meta.id
+            );
             draw_button(draw, *rect, &label, Some(mouse), live_view, selected);
         }
     }

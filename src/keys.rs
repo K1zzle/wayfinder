@@ -107,6 +107,24 @@ pub fn register(reg: &mut dyn Registrar) {
 }
 
 /// Returns `true` when the binding was pressed since the last query.
-pub fn pressed(host: &mut dyn ClientHost, action_id: &str) -> bool {
-    host.consume_click(MOD_ID, action_id)
+/// Auto-repeats while the key stays held are drained and suppressed, so held keys cannot spam
+/// one-shot actions.
+pub fn pressed(
+    host: &mut dyn ClientHost,
+    state: &mut KeyPressState,
+    action_id: &'static str,
+) -> bool {
+    let down = host.is_down(MOD_ID, action_id);
+    let was_down = state.held.insert(action_id, down).unwrap_or(false);
+    let mut clicked = false;
+    while host.consume_click(MOD_ID, action_id) {
+        clicked = true;
+    }
+    clicked && !(down && was_down)
+}
+
+/// Per-action held state used to ignore auto-repeat clicks.
+#[derive(Default)]
+pub struct KeyPressState {
+    held: std::collections::HashMap<&'static str, bool>,
 }

@@ -182,11 +182,16 @@ pub fn draw(
     if !modal_open
         && !in_overlay
         && !btn_tooltip
-        && let Some((ref set_name, idx)) = hovered_wp
-        && let Some(wp) = st
-            .pin_archive
-            .find_group(set_name)
-            .and_then(|s| s.pins.get(idx))
+        && let Some(target) = hovered_wp.as_ref()
+        && let Some(wp) = (if target.paired {
+            st.paired_pins
+                .find_group(&target.set)
+                .and_then(|s| s.pins.get(target.index))
+        } else {
+            st.pin_archive
+                .find_group(&target.set)
+                .and_then(|s| s.pins.get(target.index))
+        })
     {
         let mut lines = vec![mod_api::Text::literal(wp.display_text().to_owned())];
         let ys = if wp.use_level {
@@ -194,10 +199,23 @@ pub fn draw(
         } else {
             "~".to_owned()
         };
-        lines.push(mod_api::Text::literal(format!("{} {ys} {}", wp.pos[0], wp.pos[2])));
+        let tag = if target.paired {
+            st.paired_dim_tag.map(|t| format!("{t} ")).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        lines.push(mod_api::Text::literal(format!(
+            "{tag}{} {ys} {}",
+            wp.pos[0], wp.pos[2]
+        )));
         if let Some(track) = st.capture.player {
-            let dx = wp.pos[0] as f64 + 0.5 - track.pos[0];
-            let dz = wp.pos[2] as f64 + 0.5 - track.pos[2];
+            let scale = if target.paired {
+                st.paired_dim_scale_ratio
+            } else {
+                1.0
+            };
+            let dx = (wp.pos[0] as f64 + 0.5) * scale - track.pos[0];
+            let dz = (wp.pos[2] as f64 + 0.5) * scale - track.pos[2];
             let dist = (dx * dx + dz * dz).sqrt() as f32;
             lines.push(mod_api::Text::literal(crate::i18n::format_distance(
                 dist,
@@ -352,7 +370,7 @@ fn draw_waypoints(
     mouse: [f32; 2],
     live_view: bool,
     suppress_hover: bool,
-) -> Option<(String, usize)> {
+) -> Option<crate::ui::PinTarget> {
     let hovered_wp = if live_view && !suppress_hover {
         input::waypoint_at(st, opts, mouse)
     } else {
@@ -368,13 +386,19 @@ fn draw_waypoints(
                     && (local_allowed
                         || wp.anchor != crate::model::waypoint::PinAnchor::Local)
                 {
-                    let hot = hovered_wp.as_ref().is_some_and(|(s, idx)| {
-                        cross_tag.is_none()
-                            && st
-                                .pin_archive
-                                .find_group(s)
-                                .and_then(|set| set.pins.get(*idx))
-                                .is_some_and(|target| std::ptr::eq(target, wp))
+                    let hot = hovered_wp.as_ref().is_some_and(|target| {
+                        if target.paired != cross_tag.is_some() {
+                            return false;
+                        }
+                        let archive = if target.paired {
+                            &st.paired_pins
+                        } else {
+                            &st.pin_archive
+                        };
+                        archive
+                            .find_group(&target.set)
+                            .and_then(|set| set.pins.get(target.index))
+                            .is_some_and(|pin| std::ptr::eq(pin, wp))
                     });
                     let pt = world_to_view(opts, wx, wz);
                     if pt[0] >= -16.0

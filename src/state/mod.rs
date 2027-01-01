@@ -111,6 +111,12 @@ pub struct AtlasState {
     pub palette: PaletteCache,
     pub capture: Capture,
     pub source: Option<WorldSource>,
+    source_base_folder: String,
+    source_meta: identity::SourceMeta,
+    source_meta_dirty: bool,
+    last_source_meta_save: Option<Instant>,
+    world_check_pending: bool,
+    world_check_ticks: u32,
     pub dimension: String,
     pub dim_folder: String,
     pub viewed_dimension: String,
@@ -123,6 +129,7 @@ pub struct AtlasState {
     pub paired_pins: PinArchive,
     pub paired_dim_scale_ratio: f64,
     pub paired_dim_tag: Option<&'static str>,
+    pub paired_dimension: String,
     pub dim_config: DimensionConfig,
     pub layer: i32,
     pub pin_archive: PinArchive,
@@ -131,6 +138,9 @@ pub struct AtlasState {
     chat_wp_window: Option<Instant>,
     chat_wp_window_count: u32,
     pub export_job: Option<crate::ui::export::PendingExport>,
+    pub export_store: MapStore,
+    pub export_bake: BakedCache,
+    pub key_state: crate::keys::KeyPressState,
     pub pins_dirty: bool,
     pub pins_rev: u64,
     pub last_pin_save: Option<Instant>,
@@ -194,6 +204,12 @@ impl Default for AtlasState {
             palette: PaletteCache::new(),
             capture: Capture::default(),
             source: None,
+            source_base_folder: String::new(),
+            source_meta: identity::SourceMeta::default(),
+            source_meta_dirty: false,
+            last_source_meta_save: None,
+            world_check_pending: false,
+            world_check_ticks: 0,
             dimension: String::new(),
             dim_folder: String::new(),
             viewed_dimension: String::new(),
@@ -206,6 +222,7 @@ impl Default for AtlasState {
             paired_pins: PinArchive::default(),
             paired_dim_scale_ratio: 1.0,
             paired_dim_tag: None,
+            paired_dimension: String::new(),
             dim_config: DimensionConfig::default(),
             layer: SURFACE_LAYER,
             pin_archive: PinArchive::default(),
@@ -214,6 +231,9 @@ impl Default for AtlasState {
             chat_wp_window: None,
             chat_wp_window_count: 0,
             export_job: None,
+            export_store: MapStore::new(),
+            export_bake: BakedCache::new(2048),
+            key_state: crate::keys::KeyPressState::default(),
             pins_dirty: false,
             pins_rev: 0,
             last_pin_save: None,
@@ -316,11 +336,15 @@ impl AtlasState {
     pub fn start_level(&mut self, host: &mut dyn ClientHost, dimension: &str) {
         let prev_source_folder = self.source.as_ref().map(|s| s.folder.clone());
         if self.source.is_some() {
-            self.save_pins(&*host, true);
-            self.save_dimension_config(&*host);
-            if !self.store.source().is_empty() {
-                let _ = self.store.flush_all(&*host);
+            if !self.world_check_pending {
+                self.save_pins(&*host, true);
+                self.save_dimension_config(&*host);
             }
+            // Also retries regions left over from an earlier identity.
+            if !self.store.flush_all(&*host) {
+                eprintln!("wayfinder: some chart regions could not be saved before switching level");
+            }
+            self.save_source_meta(&*host, true);
             if !self.dimension.is_empty() {
                 self.pending_unloads.push_back(self.dimension.clone());
             }
@@ -345,11 +369,107 @@ impl AtlasState {
 
         let split = self.settings.split_servers;
         let server = host.client_session().client_server();
-        self.source = WorldSource::from_server(server.as_ref(), split);
-        let same_source = prev_source_folder.is_some()
+        let mut next_source = WorldSource::from_server(server.as_ref(), split);
+        let prev_base = self.source_base_folder.clone();
+        let prev_pending = self.world_check_pending;
+        self.source_base_folder.clear();
+        self.source_meta = identity::SourceMeta::default();
+        self.source_meta_dirty = false;
+        self.last_source_meta_save = None;
+        self.world_check_pending = false;
+        self.world_check_ticks = 0;
+        let mut early_replaced = false;
+        if let Some(src) = next_source.as_mut()
+            && src.kind == identity::SourceKind::Singleplayer
+        {
+            let base = src.folder.clone();
+            let same_base = !prev_base.is_empty() && prev_base == base;
+            let meta_path = identity::source_meta_path(&base);
+            let mut meta = match store::read_bytes(host, &meta_path) {
+                None => identity::SourceMeta::default(),
+                Some(bytes) => match serde_json::from_slice::<identity::SourceMeta>(&bytes) {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        eprintln!(
+                            "wayfinder: cannot parse world identity metadata {meta_path}: {e}; starting a fresh archive"
+                        );
+                        let backup = store::unique_backup_path(host, &meta_path);
+                        if store::write_bytes(host, &backup, &bytes).is_ok() {
+                            let msg = crate::i18n::tr_args(
+                                host,
+                                "wayfinder.msg.source_meta_corrupt",
+                                "World identity metadata was unreadable; starting a fresh map archive (backup: {0})",
+                                &[&backup],
+                            );
+                            self.set_error(msg);
+                        }
+                        identity::SourceMeta {
+                            generation: next_source_generation(host, &base),
+                            ..Default::default()
+                        }
+                    }
+                },
+            };
+            self.source_base_folder = base.clone();
+            if same_base {
+                // Dimension change inside the same loaded world: keep the active generation.
+                src.folder = identity::source_folder_for_generation(&base, meta.generation);
+                self.source_meta = meta;
+                // If the previous level was still waiting for its identity check, keep waiting.
+                self.world_check_pending =
+                    prev_pending && self.source_meta.max_game_time.is_some();
+            } else {
+                let level_opt = host.client_session().client_level();
+                let cur_gt = level_opt.and_then(|l| l.game_time(&*host));
+                let cur_spawn = if dimension == "minecraft:overworld" {
+                    level_opt
+                        .and_then(|l| l.respawn_data(&*host))
+                        .map(|d| d.pos)
+                } else {
+                    None
+                };
+                if let Some(gt) = cur_gt
+                    && gt > 0
+                {
+                    if identity::looks_like_replaced_world(
+                        meta.max_game_time,
+                        meta.overworld_spawn,
+                        gt,
+                        cur_spawn,
+                    ) {
+                        meta.generation = meta.generation.saturating_add(1);
+                        meta.max_game_time = Some(gt);
+                        meta.overworld_spawn = cur_spawn;
+                        early_replaced = true;
+                        self.source_meta_dirty = true;
+                    } else {
+                        if meta.max_game_time.is_none_or(|prev| gt > prev) {
+                            meta.max_game_time = Some(gt);
+                            self.source_meta_dirty = true;
+                        }
+                        if cur_spawn.is_some() && meta.overworld_spawn != cur_spawn {
+                            meta.overworld_spawn = cur_spawn;
+                            self.source_meta_dirty = true;
+                        }
+                    }
+                    src.folder = identity::source_folder_for_generation(&base, meta.generation);
+                    self.source_meta = meta;
+                    self.save_source_meta(&*host, true);
+                } else {
+                    src.folder = identity::source_folder_for_generation(&base, meta.generation);
+                    self.source_meta = meta;
+                    self.world_check_pending = self.source_meta.max_game_time.is_some();
+                }
+            }
+        }
+        self.source = next_source;
+        let same_source = !early_replaced
+            && prev_source_folder.is_some()
             && prev_source_folder.as_deref() == self.source.as_ref().map(|s| s.folder.as_str());
         if !same_source {
             self.pending_chat_pins.clear();
+            self.filtered_pin_cache = None;
+            self.side_pin_cache = None;
         }
         self.dimension = dimension.to_owned();
         self.dim_folder = identity::dimension_folder(dimension);
@@ -430,13 +550,23 @@ impl AtlasState {
 
         let map_id = self.dim_config.map_id().to_owned();
         if let Some(source) = &self.source {
-            self.store
-                .configure(&source.folder, &self.dim_folder, &map_id);
-            self.pin_key = None;
-            self.ensure_pins(host);
-            self.save_dimension_config(host);
-            self.discover_dimensions(host);
-            self.refresh_paired_pins(host);
+            if !self.world_check_pending {
+                self.store
+                    .configure(&source.folder, &self.dim_folder, &map_id);
+                self.pin_key = None;
+                self.ensure_pins(host);
+                self.save_dimension_config(host);
+                self.discover_dimensions(host);
+                self.refresh_paired_pins(host);
+            } else {
+                self.store.reset();
+                self.pin_archive = PinArchive::default();
+                self.pin_key = None;
+                self.paired_pins = PinArchive::default();
+                self.paired_dim_tag = None;
+                self.paired_dim_scale_ratio = 1.0;
+                self.paired_dimension.clear();
+            }
         } else {
             self.store.reset();
             self.pin_archive = PinArchive::default();
@@ -445,6 +575,7 @@ impl AtlasState {
             self.paired_pins = PinArchive::default();
             self.paired_dim_tag = None;
             self.paired_dim_scale_ratio = 1.0;
+            self.paired_dimension.clear();
         }
 
         self.layer = SURFACE_LAYER;
@@ -472,6 +603,8 @@ impl AtlasState {
         self.far_minimap_key = None;
         self.map_bake.clear();
         self.minimap_bake.clear();
+        self.export_bake.clear();
+        self.export_store.reset();
         self.region_gpu.release_all(host);
         self.minimap_region_gpu.release_all(host);
         self.viewed_region_gpu.release_all(host);
@@ -487,19 +620,21 @@ impl AtlasState {
 
     pub fn leave_level(&mut self, host: &mut dyn ClientHost) {
         self.pending_unloads.clear();
-        self.save_pins(host, true);
-        self.save_dimension_config(host);
-        if !self.store.source().is_empty() {
-            let flushed = self.store.flush_all(host);
-            if !flushed {
-                eprintln!("wayfinder: some chart regions could not be saved before leaving");
-            }
+        if !self.world_check_pending {
+            self.save_pins(host, true);
+            self.save_dimension_config(host);
         }
+        if !self.store.flush_all(host) {
+            eprintln!("wayfinder: some chart regions could not be saved before leaving");
+        }
+        self.save_source_meta(host, true);
         self.store.reset();
         self.viewed_store.reset();
         self.map_bake.clear();
         self.minimap_bake.clear();
         self.viewed_bake.clear();
+        self.export_bake.clear();
+        self.export_store.reset();
         self.region_gpu.release_all(host);
         self.minimap_region_gpu.release_all(host);
         self.viewed_region_gpu.release_all(host);
@@ -508,7 +643,14 @@ impl AtlasState {
         self.last_map_preload = None;
         self.last_minimap_preload = None;
         self.capture.reset();
+        self.palette.clear();
         self.source = None;
+        self.source_base_folder.clear();
+        self.source_meta = identity::SourceMeta::default();
+        self.source_meta_dirty = false;
+        self.last_source_meta_save = None;
+        self.world_check_pending = false;
+        self.world_check_ticks = 0;
         self.dimension.clear();
         self.viewed_dimension.clear();
         self.viewed_dim_folder.clear();
@@ -519,6 +661,7 @@ impl AtlasState {
         self.paired_pins = PinArchive::default();
         self.paired_dim_tag = None;
         self.paired_dim_scale_ratio = 1.0;
+        self.paired_dimension.clear();
         self.pin_archive = PinArchive::default();
         self.pin_key = None;
         self.pending = Pending::None;
@@ -550,11 +693,14 @@ impl AtlasState {
     }
 
     pub fn stopping(&mut self, host: &mut dyn ClientHost) {
-        self.save_pins(host, true);
-        self.save_dimension_config(host);
-        if !self.store.source().is_empty() {
-            let _ = self.store.flush_all(host);
+        if !self.world_check_pending {
+            self.save_pins(host, true);
+            self.save_dimension_config(host);
         }
+        if !self.store.flush_all(host) {
+            eprintln!("wayfinder: some chart regions could not be saved while stopping");
+        }
+        self.save_source_meta(host, true);
         self.ui_icons_tex.release(host);
         self.markers_tex.release(host);
         self.mob_icons_tex.release(host);
@@ -571,6 +717,187 @@ impl AtlasState {
         };
         let path = identity::dimension_config_path(&source.folder, &self.dim_folder);
         let _ = store::write_json(host, &path, &self.dim_config);
+    }
+
+    pub fn save_source_meta(&mut self, host: &dyn ClientHost, force: bool) {
+        if self.source_base_folder.is_empty() || !self.source_meta_dirty {
+            return;
+        }
+        if !force
+            && let Some(at) = self.last_source_meta_save
+            && at.elapsed().as_secs() < 30
+        {
+            return;
+        }
+        let path = identity::source_meta_path(&self.source_base_folder);
+        if store::write_json(host, &path, &self.source_meta) {
+            self.source_meta_dirty = false;
+            self.last_source_meta_save = Some(Instant::now());
+        }
+    }
+
+    /// Checks whether a newly loaded singleplayer save folder actually holds a new world
+    /// (reused folder name after deletion), rotating to a fresh archive generation before any
+    /// tiles are captured into the old world's folder. Returns `false` while still waiting
+    /// for the initial `game_time` sync.
+    pub(super) fn check_singleplayer_world_identity(&mut self, host: &mut dyn ClientHost) -> bool {
+        if self.source_base_folder.is_empty() {
+            self.world_check_pending = false;
+            return true;
+        }
+        let Some(level) = self.capture.level.or_else(|| host.client_session().client_level()) else {
+            return !self.world_check_pending;
+        };
+        let cur_gt = level.game_time(&*host).unwrap_or(0);
+        let cur_spawn = if self.dimension == "minecraft:overworld" {
+            level.respawn_data(&*host).map(|d| d.pos)
+        } else {
+            None
+        };
+        if self.world_check_pending {
+            if cur_gt <= 0 {
+                self.world_check_ticks = self.world_check_ticks.saturating_add(1);
+                if self.world_check_ticks < 40 {
+                    return false;
+                }
+                self.world_check_pending = false;
+                // Without game_time, a changed overworld spawn is the one reliable signal
+                // that a recreated world reused the save folder. Rotate instead of merging.
+                if let (Some(prev_spawn), Some(cur_spawn)) =
+                    (self.source_meta.overworld_spawn, cur_spawn)
+                    && prev_spawn != cur_spawn
+                {
+                    self.rotate_source_generation(host, cur_gt, Some(cur_spawn));
+                    return true;
+                }
+                let map_id = self.dim_config.map_id().to_owned();
+                if let Some(source) = self.source.clone() {
+                    self.store
+                        .configure(&source.folder, &self.dim_folder, &map_id);
+                    self.pin_key = None;
+                    self.ensure_pins(&*host);
+                    self.save_dimension_config(&*host);
+                    self.discover_dimensions(&*host);
+                    self.refresh_paired_pins(&*host);
+                }
+                return true;
+            }
+            self.world_check_pending = false;
+            if identity::looks_like_replaced_world(
+                self.source_meta.max_game_time,
+                self.source_meta.overworld_spawn,
+                cur_gt,
+                cur_spawn,
+            ) {
+                self.rotate_source_generation(host, cur_gt, cur_spawn);
+                return true;
+            }
+            // Same world confirmed after waiting for initial `game_time` sync: attach store/pins.
+            let map_id = self.dim_config.map_id().to_owned();
+            if let Some(source) = self.source.clone() {
+                self.store
+                    .configure(&source.folder, &self.dim_folder, &map_id);
+                self.pin_key = None;
+                self.ensure_pins(&*host);
+                self.save_dimension_config(&*host);
+                self.discover_dimensions(&*host);
+                self.refresh_paired_pins(&*host);
+            }
+        }
+        if cur_gt > 0 && self.source_meta.max_game_time.is_none_or(|prev| cur_gt > prev) {
+            self.source_meta.max_game_time = Some(cur_gt);
+            self.source_meta_dirty = true;
+        }
+        if cur_spawn.is_some() && self.source_meta.overworld_spawn != cur_spawn {
+            self.source_meta.overworld_spawn = cur_spawn;
+            self.source_meta_dirty = true;
+        }
+        self.save_source_meta(&*host, false);
+        true
+    }
+
+    fn rotate_source_generation(
+        &mut self,
+        host: &mut dyn ClientHost,
+        cur_gt: i64,
+        cur_spawn: Option<[i32; 3]>,
+    ) {
+        self.source_meta.generation = self.source_meta.generation.saturating_add(1);
+        // An unavailable/zero game_time is not a fingerprint; keep it unknown.
+        self.source_meta.max_game_time = (cur_gt > 0).then_some(cur_gt);
+        self.source_meta.overworld_spawn = cur_spawn;
+        self.source_meta_dirty = true;
+        self.save_source_meta(&*host, true);
+
+        let new_folder = identity::source_folder_for_generation(
+            &self.source_base_folder,
+            self.source_meta.generation,
+        );
+        if let Some(src) = self.source.as_mut() {
+            src.folder = new_folder.clone();
+        }
+        let mode = match self.settings.pick_strategy {
+            1 => PickStrategy::Confirmed,
+            2 => PickStrategy::SpawnLinked,
+            _ => PickStrategy::Unified,
+        };
+        let mut config = DimensionConfig {
+            cave_mode_type: self.settings.cave_initial_mode,
+            cave_mode_depth: self.settings.cave_band_thickness,
+            mode,
+            confirmed: mode != PickStrategy::Confirmed,
+            ..DimensionConfig::default()
+        };
+        let name = crate::i18n::tr(&*host, "wayfinder.ui.default_map", "Default");
+        config.add_map(MapMeta::new(DEFAULT_MAP_ID, &name, now_millis()));
+        config.ensure();
+        self.dim_config = config;
+        self.save_dimension_config(&*host);
+
+        self.store.reset();
+        self.store
+            .configure(&new_folder, &self.dim_folder, DEFAULT_MAP_ID);
+        self.viewed_store.reset();
+        self.viewed_dim_config = DimensionConfig::default();
+        self.viewed_layer = SURFACE_LAYER;
+        self.viewed_pins = PinArchive::default();
+
+        self.pin_archive = PinArchive::default();
+        self.pin_key = None;
+        self.pins_dirty = false;
+        self.ensure_pins(&*host);
+        self.discover_dimensions(&*host);
+        self.refresh_paired_pins(&*host);
+        self.pending_chat_pins.clear();
+        self.filtered_pin_cache = None;
+        self.side_pin_cache = None;
+        self.hover_biome_cache = None;
+        self.export_job = None;
+
+        self.layer = SURFACE_LAYER;
+        self.capture.active_layer = SURFACE_LAYER;
+        self.capture.active_depth = self.dim_config.cave_mode_depth;
+        self.capture.known_bounds = None;
+        self.capture.requeue_all();
+        self.palette.clear();
+
+        self.minimap_info_key = None;
+        self.last_map_preload = None;
+        self.last_minimap_preload = None;
+        self.map_bake.clear();
+        self.minimap_bake.clear();
+        self.viewed_bake.clear();
+        self.export_bake.clear();
+        self.export_store.reset();
+        self.far_terrain.clear();
+        self.far_map_ready = false;
+        self.far_minimap_ready = false;
+        self.far_map_key = None;
+        self.far_minimap_key = None;
+        self.region_gpu.release_all(host);
+        self.minimap_region_gpu.release_all(host);
+        self.viewed_region_gpu.release_all(host);
+        self.bump_pins_rev();
     }
 
     pub fn write_setting(&mut self, host: &dyn ClientHost, key: &str, value: &str) {
@@ -618,6 +945,20 @@ pub(super) fn now_millis() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// First unused generation folder under `worlds/<base>` (used after the identity metadata was
+/// unreadable, so old archives are never merged into a fresh world).
+fn next_source_generation(host: &dyn ClientHost, base: &str) -> u32 {
+    let mut highest = 0u32;
+    for entry in store::list_folder(host, &format!("worlds/{base}")) {
+        if let Some(rest) = entry.strip_prefix("__g")
+            && let Ok(generation) = rest.parse::<u32>()
+        {
+            highest = highest.max(generation);
+        }
+    }
+    highest.saturating_add(1).max(1)
 }
 
 pub fn gui_size(host: &dyn ClientHost) -> [u32; 2] {

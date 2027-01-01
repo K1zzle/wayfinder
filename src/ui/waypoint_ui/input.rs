@@ -33,6 +33,10 @@ pub fn mouse_pressed(
 ) -> Flow {
     let [gw, gh] = gui_size(host);
     let l = layout(gw as f32, gh as f32);
+    // Any click that is not aimed at deleting the active group disarms the confirmation.
+    if !(button == 0 && hit(l.delete_set, mouse) && st.pin_archive.groups.len() > 1) {
+        st.waypoint_ui.set_delete_armed = false;
+    }
     if crate::ui::chat_prompt_click(host, st, mouse, gw as f32, gh as f32, button) {
         return Flow::Cancel;
     }
@@ -599,7 +603,7 @@ pub fn key_pressed(
     host: &dyn ClientHost,
     st: &mut AtlasState,
     key: &str,
-    _repeat: bool,
+    repeat: bool,
     modifiers: u32,
 ) -> Flow {
     let ctrl = modifiers & 2 != 0;
@@ -703,7 +707,15 @@ pub fn key_pressed(
             }
         }
     }
-    if crate::ui::matches_mod_key(host, crate::keys::ACT_OPEN_CHART, key, "key.keyboard.m") {
+    if !repeat
+        && crate::ui::matches_mod_key(
+            host,
+            crate::keys::ACT_OPEN_CHART,
+            key,
+            modifiers,
+            "key.keyboard.m",
+        )
+    {
         st.waypoint_ui.reset_transient();
         st.screen_mode = ScreenMode::Map;
         return Flow::Cancel;
@@ -711,7 +723,15 @@ pub fn key_pressed(
     Flow::Continue
 }
 
-pub fn char_typed(_host: &dyn ClientHost, st: &mut AtlasState, c: char, _modifiers: u32) -> Flow {
+pub fn char_typed(host: &dyn ClientHost, st: &mut AtlasState, c: char, _modifiers: u32) -> Flow {
+    // A key that opened the editor (e.g. B on the chart) still delivers its synthesized
+    // characters. Swallow the first one and every repeat while the key stays held.
+    let key_down = host.is_down(crate::MOD_ID, crate::keys::ACT_DROP_PIN);
+    let (next_swallow, swallow) = swallow_char(st.waypoint_ui.swallow_chars, key_down);
+    st.waypoint_ui.swallow_chars = next_swallow;
+    if swallow {
+        return Flow::Cancel;
+    }
     // Focus priority: set_rename_editing -> filter_focus -> editing.
     if st.waypoint_ui.set_rename_editing {
         push_text_field_char(
@@ -790,6 +810,24 @@ pub fn char_typed(_host: &dyn ClientHost, st: &mut AtlasState, c: char, _modifie
     Flow::Continue
 }
 
+/// State machine for swallowing characters synthesized by the key that opened the editor:
+/// 0 = off, 1 = armed (no character seen yet), 2 = at least one character swallowed.
+/// Returns `(new_state, swallow_this_char)`.
+fn swallow_char(state: u8, key_down: bool) -> (u8, bool) {
+    match state {
+        0 => (0, false),
+        1 => (2, true),
+        _ => {
+            if key_down {
+                (2, true)
+            } else {
+                (0, false)
+            }
+        }
+    }
+}
+
+
 fn commit_set_rename(host: &dyn ClientHost, st: &mut AtlasState) {
     st.waypoint_ui.set_rename_editing = false;
     st.waypoint_ui.select_all = false;
@@ -825,5 +863,23 @@ fn commit_set_rename(host: &dyn ClientHost, st: &mut AtlasState) {
             &[&name],
         );
         st.waypoint_ui.set_message(msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::swallow_char;
+
+    #[test]
+    fn key_synthesized_chars_are_swallowed_until_release() {
+        // Initial char arrives while the key is still held.
+        assert_eq!(swallow_char(1, true), (2, true));
+        assert_eq!(swallow_char(2, true), (2, true));
+        // After release the next real character goes through.
+        assert_eq!(swallow_char(2, false), (0, false));
+        assert_eq!(swallow_char(0, false), (0, false));
+        // Fast tap: the synthesized char arrives after release and is still swallowed once.
+        assert_eq!(swallow_char(1, false), (2, true));
+        assert_eq!(swallow_char(2, false), (0, false));
     }
 }

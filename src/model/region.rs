@@ -128,32 +128,33 @@ impl RegionData {
         self.tiles.is_empty() && self.block_palette.is_empty() && self.biome_palette.is_empty()
     }
 
-    /// Intern a canonical block-state string, returning its palette index.
-    pub fn intern_block(&mut self, name: &str) -> u16 {
+    /// Intern a canonical block-state string, returning its palette index. `None` when the
+    /// 16-bit palette is full — callers must not alias a different state onto the last slot.
+    pub fn intern_block(&mut self, name: &str) -> Option<u16> {
         if let Some(id) = self.block_index.get(name) {
-            return *id;
+            return Some(*id);
         }
         if self.block_palette.len() >= MAX_PALETTE {
-            return (self.block_palette.len() - 1) as u16;
+            return None;
         }
         let id = self.block_palette.len() as u16;
         self.block_palette.push(name.to_owned());
         self.block_index.insert(name.to_owned(), id);
-        id
+        Some(id)
     }
 
     /// Intern a biome id, returning its palette index.
-    pub fn intern_biome(&mut self, name: &str) -> u16 {
+    pub fn intern_biome(&mut self, name: &str) -> Option<u16> {
         if let Some(id) = self.biome_index.get(name) {
-            return *id;
+            return Some(*id);
         }
         if self.biome_palette.len() >= MAX_PALETTE {
-            return (self.biome_palette.len() - 1) as u16;
+            return None;
         }
         let id = self.biome_palette.len() as u16;
         self.biome_palette.push(name.to_owned());
         self.biome_index.insert(name.to_owned(), id);
-        id
+        Some(id)
     }
 
     pub fn encode(&mut self) -> Vec<u8> {
@@ -360,10 +361,10 @@ mod tests {
 
     fn sample_region() -> RegionData {
         let mut region = RegionData::new();
-        let stone = region.intern_block("minecraft:stone");
-        let grass = region.intern_block("minecraft:grass_block");
-        let water = region.intern_block("minecraft:water[level=0]");
-        let plains = region.intern_biome("minecraft:plains");
+        let stone = region.intern_block("minecraft:stone").unwrap();
+        let grass = region.intern_block("minecraft:grass_block").unwrap();
+        let water = region.intern_block("minecraft:water[level=0]").unwrap();
+        let plains = region.intern_biome("minecraft:plains").unwrap();
         let mut tile = Tile::new();
         for z in 0..16 {
             for x in 0..16 {
@@ -397,8 +398,8 @@ mod tests {
         // A second encode with no edits reuses the cached packed tiles.
         let again = back.encode();
         assert_eq!(again, bytes);
-        assert_eq!(back.intern_block("minecraft:stone"), 0);
-        assert_eq!(back.intern_block("minecraft:dirt"), 3);
+        assert_eq!(back.intern_block("minecraft:stone"), Some(0));
+        assert_eq!(back.intern_block("minecraft:dirt"), Some(3));
     }
 
     #[test]
@@ -420,9 +421,18 @@ mod tests {
     }
 
     #[test]
+    fn palette_overflow_returns_none_instead_of_aliasing() {
+        let mut region = RegionData::new();
+        region.block_palette = vec![String::new(); MAX_PALETTE];
+        region.biome_palette = vec![String::new(); MAX_PALETTE];
+        assert_eq!(region.intern_block("minecraft:stone"), None);
+        assert_eq!(region.intern_biome("minecraft:plains"), None);
+    }
+
+    #[test]
     fn rejects_bad_palette_reference() {
         let mut region = RegionData::new();
-        region.intern_block("minecraft:stone");
+        let _ = region.intern_block("minecraft:stone");
         let mut tile = Tile::new();
         let cell = Cell::new(5, 0, 0, 0);
         tile.set(0, 0, cell);

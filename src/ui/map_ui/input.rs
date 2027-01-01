@@ -10,7 +10,7 @@ use crate::model::waypoint::{Pin, PinAnchor, PinKind, encode_share_link, pick_sw
 use crate::render::compose::{self, world_to_view};
 use crate::state::{AtlasState, gui_size};
 use crate::ui::{
-    ContextAction, Pending, ScreenMode, WaypointEdit, handle_text_field_key, hit,
+    ContextAction, Pending, PinTarget, ScreenMode, WaypointEdit, handle_text_field_key, hit,
     push_text_field_char, translate,
 };
 
@@ -126,7 +126,11 @@ pub fn mouse_pressed(
                     commit_map_panel_edits(host, st);
                     st.map_view.map_rename_editing = true;
                     st.map_view.select_all = false;
-                    st.map_view.map_rename_text = st.dim_config.map_name().to_owned();
+                    st.map_view.map_rename_text = crate::ui::display_map_name(
+                        host,
+                        st.dim_config.map_id(),
+                        st.dim_config.map_name(),
+                    );
                     st.map_view.cursor = st.map_view.map_rename_text.chars().count();
                     st.map_view.cursor_blink_at = Some(Instant::now());
                 }
@@ -462,7 +466,7 @@ pub fn mouse_pressed(
             None
         };
         let items = if live_view {
-            st.current_context_items(wp_target.is_some())
+            st.current_context_items(wp_target.as_ref())
         } else {
             st.viewed_dimension_context_items()
         };
@@ -501,9 +505,25 @@ pub fn mouse_released(
         if was_click && st.is_viewing_live_dimension() {
             let [gw, gh] = gui_size(host);
             let opts = st.map_options(gw, gh);
-            if let Some((set_name, index)) = waypoint_at(st, &opts, mouse) {
+            if let Some(target) = waypoint_at(st, &opts, mouse) {
                 st.map_view.last_empty_click = None;
-                open_edit_for_target(st, &set_name, index);
+                if target.paired {
+                    // Paired pins belong to the other dimension's archive: offer the read-only
+                    // actions instead of opening the live editor for a different pin.
+                    let world = compose::view_to_world(&opts, mouse[0], mouse[1]);
+                    let bx = world[0].floor() as i32;
+                    let bz = world[1].floor() as i32;
+                    let items = st.current_context_items(Some(&target));
+                    st.map_view.context_menu = Some(crate::ui::ContextMenu {
+                        screen_pos: mouse,
+                        world_block: [bx, bz],
+                        waypoint_target: Some(target),
+                        items,
+                        delete_armed: false,
+                    });
+                    return Flow::Cancel;
+                }
+                open_edit_for_target(st, &target.set, target.index);
                 return Flow::Cancel;
             }
             // Double-click on empty map opens waypoint creation at that block.
@@ -649,7 +669,7 @@ pub fn key_pressed(
     host: &dyn ClientHost,
     st: &mut AtlasState,
     key: &str,
-    _repeat: bool,
+    repeat: bool,
     modifiers: u32,
 ) -> Flow {
     let ctrl = modifiers & 2 != 0;
@@ -783,29 +803,73 @@ pub fn key_pressed(
     }
     let [gw, gh] = gui_size(host);
     let (sw, sh) = (gw as f32, gh as f32);
-    if crate::ui::matches_mod_key(host, crate::keys::ACT_ZOOM_CLOSER, key, "key.keyboard.i") {
+    if crate::ui::matches_mod_key(
+        host,
+        crate::keys::ACT_ZOOM_CLOSER,
+        key,
+        modifiers,
+        "key.keyboard.i",
+    ) {
         zoom_at(st, sw, sh, [sw / 2.0, sh / 2.0], 1.0 / 1.2);
         return Flow::Cancel;
     }
-    if crate::ui::matches_mod_key(host, crate::keys::ACT_ZOOM_WIDER, key, "key.keyboard.o") {
+    if crate::ui::matches_mod_key(
+        host,
+        crate::keys::ACT_ZOOM_WIDER,
+        key,
+        modifiers,
+        "key.keyboard.o",
+    ) {
         zoom_at(st, sw, sh, [sw / 2.0, sh / 2.0], 1.2);
         return Flow::Cancel;
     }
-    if crate::ui::matches_mod_key(host, crate::keys::ACT_PIN_BROWSER, key, "key.keyboard.u") {
+    if !repeat
+        && crate::ui::matches_mod_key(
+            host,
+            crate::keys::ACT_PIN_BROWSER,
+            key,
+            modifiers,
+            "key.keyboard.u",
+        )
+    {
         st.waypoint_ui.return_to_map = true;
         st.screen_mode = ScreenMode::Waypoints;
         st.waypoint_ui.filter_focus = false;
         return Flow::Cancel;
     }
-    if crate::ui::matches_mod_key(host, crate::keys::ACT_OPEN_CHART, key, "key.keyboard.m") {
+    if !repeat
+        && crate::ui::matches_mod_key(
+            host,
+            crate::keys::ACT_OPEN_CHART,
+            key,
+            modifiers,
+            "key.keyboard.m",
+        )
+    {
         st.pending = Pending::CloseScreen;
         return Flow::Cancel;
     }
-    if crate::ui::matches_mod_key(host, crate::keys::ACT_OPEN_PREFS, key, "key.keyboard.y") {
+    if !repeat
+        && crate::ui::matches_mod_key(
+            host,
+            crate::keys::ACT_OPEN_PREFS,
+            key,
+            modifiers,
+            "key.keyboard.y",
+        )
+    {
         st.pending = Pending::CloseThenModSettings;
         return Flow::Cancel;
     }
-    if crate::ui::matches_mod_key(host, crate::keys::ACT_DROP_PIN, key, "key.keyboard.b") {
+    if !repeat
+        && crate::ui::matches_mod_key(
+            host,
+            crate::keys::ACT_DROP_PIN,
+            key,
+            modifiers,
+            "key.keyboard.b",
+        )
+    {
         if let Some(track) = st.capture.player {
             let pos = [
                 track.pos[0].floor() as i32,
@@ -813,6 +877,7 @@ pub fn key_pressed(
                 track.pos[2].floor() as i32,
             ];
             start_new_waypoint_edit(st, pos);
+            st.waypoint_ui.swallow_chars = 1;
         }
         return Flow::Cancel;
     }
@@ -837,7 +902,9 @@ pub fn key_pressed(
             Flow::Cancel
         }
         "key.keyboard.h" => {
-            st.map_view.controls_open = !st.map_view.controls_open;
+            if !repeat {
+                st.map_view.controls_open = !st.map_view.controls_open;
+            }
             Flow::Cancel
         }
         _ => Flow::Continue,
@@ -1014,7 +1081,7 @@ pub(super) fn waypoint_at(
     st: &AtlasState,
     opts: &compose::ComposeOptions,
     mouse: [f32; 2],
-) -> Option<(String, usize)> {
+) -> Option<PinTarget> {
     if !st.is_viewing_live_dimension()
         || !st.settings.pins_active
         || !st.settings.map_draw_pins
@@ -1023,28 +1090,53 @@ pub(super) fn waypoint_at(
     }
     let zoom = 1.0 / opts.bpp.max(1e-9);
     let local_allowed = zoom >= st.settings.local_pin_min_zoom as f64;
-    let mut best: Option<(String, usize, f32)> = None;
+    let mut best: Option<(PinTarget, f32)> = None;
+    let mut consider = |set: &str, index: usize, wp: &Pin, scale: f64, paired: bool| {
+        if wp.muted && !st.settings.include_muted_pins {
+            return;
+        }
+        if !local_allowed && wp.anchor == PinAnchor::Local {
+            return;
+        }
+        let pt = world_to_view(
+            opts,
+            (wp.pos[0] as f64 + 0.5) * scale,
+            (wp.pos[2] as f64 + 0.5) * scale,
+        );
+        let dx = pt[0] - mouse[0];
+        let dy = pt[1] - mouse[1];
+        let d2 = dx * dx + dy * dy;
+        if d2 <= 11.0 * 11.0 && best.as_ref().is_none_or(|b| d2 < b.1) {
+            best = Some((
+                PinTarget {
+                    set: set.to_owned(),
+                    index,
+                    paired,
+                },
+                d2,
+            ));
+        }
+    };
     for set in &st.pin_archive.groups {
         if !st.settings.merge_pin_groups && set.title != st.pin_archive.active_group {
             continue;
         }
         for (i, wp) in set.pins.iter().enumerate() {
-            if wp.muted && !st.settings.include_muted_pins {
+            consider(&set.title, i, wp, 1.0, false);
+        }
+    }
+    let paired_scaled = st.settings.pair_nether_scale && st.paired_dim_tag.is_some();
+    if paired_scaled {
+        for set in &st.paired_pins.groups {
+            if !st.settings.merge_pin_groups && set.title != st.paired_pins.active_group {
                 continue;
             }
-            if !local_allowed && wp.anchor == PinAnchor::Local {
-                continue;
-            }
-            let pt = world_to_view(opts, wp.pos[0] as f64 + 0.5, wp.pos[2] as f64 + 0.5);
-            let dx = pt[0] - mouse[0];
-            let dy = pt[1] - mouse[1];
-            let d2 = dx * dx + dy * dy;
-            if d2 <= 11.0 * 11.0 && best.as_ref().map(|b| d2 < b.2).unwrap_or(true) {
-                best = Some((set.title.clone(), i, d2));
+            for (i, wp) in set.pins.iter().enumerate() {
+                consider(&set.title, i, wp, st.paired_dim_scale_ratio, true);
             }
         }
     }
-    best.map(|(s, i, _)| (s, i))
+    best.map(|(target, _)| target)
 }
 
 fn open_edit_for_target(st: &mut AtlasState, set_name: &str, index: usize) {
@@ -1187,16 +1279,19 @@ fn execute_context_action(
             st.waypoint_ui.set_message(msg);
         }
         ContextAction::EditPin => {
-            if let Some((set_name, index)) = &menu.waypoint_target {
-                open_edit_for_target(st, set_name, *index);
+            if let Some(target) = &menu.waypoint_target
+                && !target.paired
+            {
+                open_edit_for_target(st, &target.set, target.index);
             }
         }
         ContextAction::TogglePin => {
-            if let Some((set_name, index)) = &menu.waypoint_target
+            if let Some(target) = &menu.waypoint_target
+                && !target.paired
                 && let Some(wp) = st
                     .pin_archive
-                    .find_group_mut(set_name)
-                    .and_then(|s| s.pins.get_mut(*index))
+                    .find_group_mut(&target.set)
+                    .and_then(|s| s.pins.get_mut(target.index))
             {
                 wp.muted = !wp.muted;
                 let state = if wp.muted {
@@ -1217,14 +1312,28 @@ fn execute_context_action(
             }
         }
         ContextAction::SharePin => {
-            if let Some((set_name, index)) = &menu.waypoint_target
-                && let Some(wp) = st
-                    .pin_archive
-                    .find_group(set_name)
-                    .and_then(|s| s.pins.get(*index))
-                    .cloned()
-            {
-                let msg = encode_share_link(&wp, &st.dimension);
+            if let Some(target) = &menu.waypoint_target {
+                let (pin, dim) = if target.paired {
+                    (
+                        st.paired_pins
+                            .find_group(&target.set)
+                            .and_then(|s| s.pins.get(target.index))
+                            .cloned(),
+                        st.paired_dimension.clone(),
+                    )
+                } else {
+                    (
+                        st.pin_archive
+                            .find_group(&target.set)
+                            .and_then(|s| s.pins.get(target.index))
+                            .cloned(),
+                        st.dimension.clone(),
+                    )
+                };
+                let Some(wp) = pin else {
+                    return;
+                };
+                let msg = encode_share_link(&wp, &dim);
                 st.pending = Pending::SendChat(msg);
                 let msg = translate(
                     host,
@@ -1235,11 +1344,12 @@ fn execute_context_action(
             }
         }
         ContextAction::DeletePin => {
-            if let Some((set_name, index)) = &menu.waypoint_target
-                && let Some(set) = st.pin_archive.find_group_mut(set_name)
-                && *index < set.pins.len()
+            if let Some(target) = &menu.waypoint_target
+                && !target.paired
+                && let Some(set) = st.pin_archive.find_group_mut(&target.set)
+                && target.index < set.pins.len()
             {
-                let removed = set.pins.remove(*index);
+                let removed = set.pins.remove(target.index);
                 st.waypoint_ui.selected = None;
                 st.mark_pins_dirty();
                 st.save_pins(host, true);

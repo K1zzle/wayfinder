@@ -109,7 +109,7 @@ impl AtlasState {
         ]
     }
 
-    pub fn current_context_items(&self, has_pin_at: bool) -> Vec<ContextItem> {
+    pub fn current_context_items(&self, target: Option<&crate::ui::PinTarget>) -> Vec<ContextItem> {
         let mut items = vec![
             ContextItem {
                 label: "wayfinder.ctx.new_pin",
@@ -120,23 +120,27 @@ impl AtlasState {
                 action: crate::ui::ContextAction::CreateQuickPin,
             },
         ];
-        if has_pin_at {
-            items.push(ContextItem {
-                label: "wayfinder.ctx.edit_pin",
-                action: crate::ui::ContextAction::EditPin,
-            });
-            items.push(ContextItem {
-                label: "wayfinder.ctx.mute_pin",
-                action: crate::ui::ContextAction::TogglePin,
-            });
+        if let Some(target) = target {
+            if !target.paired {
+                items.push(ContextItem {
+                    label: "wayfinder.ctx.edit_pin",
+                    action: crate::ui::ContextAction::EditPin,
+                });
+                items.push(ContextItem {
+                    label: "wayfinder.ctx.mute_pin",
+                    action: crate::ui::ContextAction::TogglePin,
+                });
+            }
             items.push(ContextItem {
                 label: "wayfinder.ctx.share_pin",
                 action: crate::ui::ContextAction::SharePin,
             });
-            items.push(ContextItem {
-                label: "wayfinder.ctx.remove_pin",
-                action: crate::ui::ContextAction::DeletePin,
-            });
+            if !target.paired {
+                items.push(ContextItem {
+                    label: "wayfinder.ctx.remove_pin",
+                    action: crate::ui::ContextAction::DeletePin,
+                });
+            }
         }
         items.push(ContextItem {
             label: "wayfinder.ctx.teleport",

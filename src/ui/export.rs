@@ -18,21 +18,66 @@ pub enum ExportOutcome {
 /// Write a file through a sibling temporary file and rename so a crash never leaves half a PNG.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn write_atomic(file: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let name = file
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "export.png".to_owned());
-    let tmp = file.with_file_name(format!("{name}.tmp"));
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    let pid = std::process::id();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = file.with_file_name(format!("{name}.{pid}.{seq}.tmp"));
+    {
+        let mut handle = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        if let Err(e) = handle.write_all(bytes).and_then(|()| handle.sync_all()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+    }
     #[cfg(windows)]
-    if file.exists() {
-        let _ = std::fs::remove_file(file);
+    {
+        // Keep the previous export until the new one is in place; restore it if the swap fails.
+        let backup = file.with_file_name(format!("{name}.{pid}.{seq}.old"));
+        let had_old = std::fs::rename(file, &backup).is_ok();
+        match std::fs::rename(&tmp, file) {
+            Ok(()) => {
+                if had_old {
+                    let _ = std::fs::remove_file(&backup);
+                }
+                sync_parent_dir(file);
+                return Ok(());
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                if had_old {
+                    let _ = std::fs::rename(&backup, file);
+                }
+                return Err(e.to_string());
+            }
+        }
     }
-    if let Err(e) = std::fs::rename(&tmp, file) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = std::fs::rename(&tmp, file) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        sync_parent_dir(file);
+        Ok(())
     }
-    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_parent_dir(file: &std::path::Path) {
+    #[cfg(unix)]
+    if let Some(dir) = file.parent()
+        && let Ok(handle) = std::fs::File::open(dir)
+    {
+        let _ = handle.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = file;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -81,6 +126,11 @@ pub(super) fn disk_region_bounds(
         let (Ok(rx), Ok(rz)) = (xs.parse::<i32>(), zs.parse::<i32>()) else {
             continue;
         };
+        // Ignore absurd filenames (hand-placed/corrupt files must not inflate the export plan).
+        const MAX_REGION_COORD: i32 = 60_000;
+        if rx.abs() > MAX_REGION_COORD || rz.abs() > MAX_REGION_COORD {
+            continue;
+        }
         let (min_cx, max_cx) = (
             rx.saturating_mul(32),
             rx.saturating_mul(32).saturating_add(31),
@@ -121,14 +171,31 @@ pub fn export_map(_host: &dyn ClientHost, _st: &mut AtlasState) -> Result<Export
 /// Encode RGBA8 pixels as a PNG (8-bit truecolour with alpha, Sub filter, fixed-Huffman LZ77
 /// deflate with stored-block fallback if compression does not shrink the stream).
 /// Takes ownership of `rgba` so it can be freed before deflate runs, cutting peak export RAM.
-#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg(test)]
 pub(super) fn encode_png(width: u32, height: u32, rgba: Vec<u8>) -> Vec<u8> {
+    encode_png_cancellable(width, height, rgba, None)
+        .expect("an uncancellable encode always completes")
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(super) fn encode_png_cancellable(
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<Vec<u8>> {
     let w = width as usize;
     let h = height as usize;
     debug_assert_eq!(rgba.len(), w * h * 4);
+    let cancelled = || {
+        cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    };
     let stride = w * 4;
     let mut raw = Vec::with_capacity((stride + 1) * h);
     for y in 0..h {
+        if y % 128 == 0 && cancelled() {
+            return None;
+        }
         let row = &rgba[y * stride..(y + 1) * stride];
         raw.push(1); // PNG filter type 1: Sub (bpp = 4)
         for i in 0..stride {
@@ -137,10 +204,16 @@ pub(super) fn encode_png(width: u32, height: u32, rgba: Vec<u8>) -> Vec<u8> {
         }
     }
     drop(rgba);
+    if cancelled() {
+        return None;
+    }
 
     // Build zlib stream freeing intermediate buffers immediately to limit peak RAM.
     let checksum = adler32(&raw);
-    let compressed = deflate_fixed(&raw);
+    let compressed = deflate_fixed(&raw, cancel)?;
+    if cancelled() {
+        return None;
+    }
     let stored_len = raw.len() + ((raw.len() / 65_535) + 1) * 5;
     let mut zlib = Vec::with_capacity(2 + compressed.len().min(stored_len) + 4);
     zlib.push(0x78);
@@ -179,12 +252,12 @@ pub(super) fn encode_png(width: u32, height: u32, rgba: Vec<u8>) -> Vec<u8> {
     write_chunk(&mut png, b"IDAT", &zlib);
     drop(zlib);
     write_chunk(&mut png, b"IEND", &[]);
-    png
+    Some(png)
 }
 
 /// Pure-Rust, safe LZ77 + fixed-Huffman DEFLATE encoder (single final block, BTYPE=01).
 #[cfg(any(not(target_arch = "wasm32"), test))]
-fn deflate_fixed(data: &[u8]) -> Vec<u8> {
+fn deflate_fixed(data: &[u8], cancel: Option<&std::sync::atomic::AtomicBool>) -> Option<Vec<u8>> {
     struct BitWriter {
         out: Vec<u8>,
         acc: u64,
@@ -298,6 +371,12 @@ fn deflate_fixed(data: &[u8]) -> Vec<u8> {
 
     let mut i = 0usize;
     while i < data.len() {
+        if i.is_multiple_of(8192)
+            && let Some(flag) = cancel
+            && flag.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
         let mut best_len = 0usize;
         let mut best_dist = 0usize;
         if i + 3 <= data.len() {
@@ -345,7 +424,7 @@ fn deflate_fixed(data: &[u8]) -> Vec<u8> {
         }
     }
     bw.lit(256); // end of block
-    bw.finish()
+    Some(bw.finish())
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]

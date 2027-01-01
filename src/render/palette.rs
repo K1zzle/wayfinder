@@ -42,6 +42,10 @@ pub struct PaletteCache {
     vanilla_ids: HashMap<u8, Option<[u8; 4]>>,
 }
 
+/// Upper bound for the unbounded colour/state caches; crossing it clears them (they repopulate
+/// lazily) so long sessions across many worlds/modpacks cannot grow memory without limit.
+const MAX_PALETTE_ENTRIES: usize = 16_384;
+
 fn vanilla_alpha_for(name: &str) -> u8 {
     let base = name.split('[').next().unwrap_or(name);
     if base == "minecraft:water" || base == "minecraft:lava" {
@@ -180,6 +184,18 @@ impl PaletteCache {
         if version != self.version {
             self.clear();
             self.version = version;
+        }
+        self.enforce_limit();
+    }
+
+    fn enforce_limit(&mut self) {
+        let resolved: usize = self.resolved.iter().map(HashMap::len).sum();
+        if resolved > MAX_PALETTE_ENTRIES
+            || self.blocks.len() > MAX_PALETTE_ENTRIES
+            || self.sprites.len() > MAX_PALETTE_ENTRIES
+            || self.tints.len() > MAX_PALETTE_ENTRIES
+        {
+            self.clear();
         }
     }
 
@@ -357,6 +373,11 @@ impl PaletteCache {
                     } else {
                         eprintln!("wayfinder: cannot read sprite pixels: {e}");
                         failed.insert((batch[0].array, batch[0].layer));
+                        // Remember the failure as a negative cache entry so every later tile
+                        // does not ask the host for the same sprite again.
+                        sprites
+                            .entry((batch[0].array, batch[0].layer))
+                            .or_insert(None);
                     }
                 }
             }
@@ -388,8 +409,6 @@ impl PaletteCache {
                     translucent: rgba[3] < 255,
                 }
             } else {
-                let sprite_failed =
-                    sprite.is_some_and(|s| failed_sprites.contains(&(s.array, s.layer)));
                 let base =
                     sprite.and_then(|s| self.sprites.get(&(s.array, s.layer)).copied().flatten());
                 match base {
@@ -399,15 +418,11 @@ impl PaletteCache {
                         translucent,
                     },
                     None => {
-                        let fallback = StateColor {
+                        StateColor {
                             rgba: vanilla_fallback.unwrap_or([255, 0, 255, 255]),
                             tint_index: if need_tint_index { tint_index } else { -1 },
                             translucent: false,
-                        };
-                        if sprite_failed {
-                            continue;
                         }
-                        fallback
                     }
                 }
             };
@@ -723,5 +738,15 @@ mod tests {
             Some(0x43D5EE)
         );
         assert!(fallback_biome_tint("minecraft:grass_block", "minecraft:plains").is_some());
+    }
+
+    #[test]
+    fn palette_cache_is_bounded() {
+        let mut cache = PaletteCache::new();
+        for i in 0..=MAX_PALETTE_ENTRIES {
+            cache.blocks.insert(format!("state_{i}"), None);
+        }
+        cache.enforce_limit();
+        assert!(cache.blocks.is_empty());
     }
 }

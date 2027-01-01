@@ -308,31 +308,44 @@ fn trim_encoded_to_budget(encoded: &str, max_len: usize) -> &str {
 /// Encodes a pin into the v2 chat exchange format:
 /// `wayfinder-wp2?dim=<enc>&e=<x>&n=<z>&h=<y>&label=<enc>&glyph=<enc>&tint=RRGGBB&turn=0|1&face=<deg>`.
 pub fn encode_share_link(pin: &Pin, dimension: &str) -> String {
-    let dim_enc = percent_encode(dimension);
+    // Only a valid dimension id is shared; fall back to the overworld instead of emitting
+    // characters the receiver would reject.
+    let dim_clean = validate_dim_token(dimension).unwrap_or_else(|| "minecraft:overworld".to_owned());
+    let dim_enc = percent_encode(&dim_clean);
     let h_part = if pin.use_level {
         pin.pos[1].to_string()
     } else {
         String::new()
     };
-    let glyph_enc = percent_encode(&pin.glyph);
+    let glyph_clean: String = strip_formatting_and_ctl(&pin.glyph).chars().take(3).collect();
+    let glyph_enc = percent_encode(&glyph_clean);
     let tint_hex = format_hex_rgb(pin.tint);
     let turn_flag = if pin.turn_on_arrival { '1' } else { '0' };
-    let head_part = format!(
-        "{SHARE_PREFIX}dim={dim_enc}&e={}&n={}&h={h_part}&label=",
-        pin.pos[0], pin.pos[2]
-    );
     let tail_part = format!("&glyph={glyph_enc}&tint={tint_hex}&turn={turn_flag}&face={}", pin.heading);
+    let make_head = |with_dim: bool| -> String {
+        let dim_part = if with_dim {
+            format!("dim={dim_enc}&")
+        } else {
+            String::new()
+        };
+        format!(
+            "{SHARE_PREFIX}{dim_part}e={}&n={}&h={h_part}&label=",
+            pin.pos[0], pin.pos[2]
+        )
+    };
+    let mut head_part = make_head(true);
+    if head_part.len() + tail_part.len() > 255 {
+        // Exotic long dimension ids no longer fit the chat limit; omit dim so the receiver
+        // uses its current dimension rather than sending an over-long, unparseable link.
+        head_part = make_head(false);
+    }
     let label_enc = percent_encode(&pin.label);
     let full = format!("{head_part}{label_enc}{tail_part}");
     if full.len() <= 255 {
         return full;
     }
     let budget = 255usize.saturating_sub(head_part.len() + tail_part.len());
-    let mut clipped = trim_encoded_to_budget(&label_enc, budget);
-    // Avoid truncating inside a multibyte UTF-8 percent-encoded sequence.
-    while !clipped.is_empty() && std::str::from_utf8(percent_decode(clipped).as_bytes()).is_err() {
-        clipped = trim_encoded_to_budget(clipped, clipped.len().saturating_sub(3));
-    }
+    let clipped = trim_encoded_to_budget(&label_enc, budget);
     // Trim trailing lone replacement char if byte boundary sliced a UTF-8 char.
     let decoded = percent_decode(clipped);
     let safe_label = decoded.trim_end_matches('\u{FFFD}');
@@ -386,7 +399,12 @@ pub fn decode_share_link(line: &str) -> Option<(Pin, Option<String>)> {
             "glyph" => glyph_raw = Some(v),
             "tint" => tint_raw = Some(v),
             "turn" => turn = v == "1",
-            "face" => heading = v.parse::<i32>().unwrap_or(0),
+            "face" => {
+                heading = v
+                    .parse::<i32>()
+                    .map(|h| h.rem_euclid(360))
+                    .unwrap_or(0)
+            }
             _ => {}
         }
     }
@@ -398,9 +416,8 @@ pub fn decode_share_link(line: &str) -> Option<(Pin, Option<String>)> {
         Some(raw) => (raw.parse::<i32>().ok().map(clamp_coord)?, true),
     };
     let clean_field = |raw: &str, max_chars: usize| -> String {
-        percent_decode(raw)
+        strip_formatting_and_ctl(&percent_decode(raw))
             .chars()
-            .filter(|c| !c.is_control())
             .take(max_chars)
             .collect::<String>()
             .trim()
@@ -662,5 +679,26 @@ mod tests {
             decode_share_link("wayfinder-wp2?dim=mod%3Aa%3Ab&e=1&n=2&h=3&label=X&glyph=X&tint=123456&turn=0&face=0")
                 .unwrap();
         assert_eq!(dim_bad, None);
+    }
+
+    #[test]
+    fn share_link_stays_bounded_with_long_dimension_and_strips_formatting() {
+        let mut pin = Pin::new("Base", 10, 64, -20, PIN_SWATCHES[3]);
+        pin.glyph = "ABCDEFGH".to_owned();
+        let long_dim = format!("a:{}", "/".repeat(120));
+        let link = encode_share_link(&pin, &long_dim);
+        assert!(link.len() <= 255, "len={}", link.len());
+        // The over-long dimension cannot fit, so it is omitted instead of overflowing chat.
+        assert!(!link.contains("dim="));
+        let (back, dim) = decode_share_link(&link).unwrap();
+        assert_eq!(dim, None);
+        assert_eq!(back.glyph, "ABC");
+
+        let line = "wayfinder-wp2?dim=minecraft%3Aoverworld&e=1&n=2&h=3&label=%C2%A7cBase&glyph=A&tint=123456&turn=0&face=-90";
+        let (parsed, dim) = decode_share_link(line).unwrap();
+        assert!(!parsed.label.contains('§'));
+        assert_eq!(parsed.label, "Base");
+        assert_eq!(parsed.heading, 270);
+        assert_eq!(dim.as_deref(), Some("minecraft:overworld"));
     }
 }

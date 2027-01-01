@@ -14,8 +14,20 @@ use crate::model::tile::Tile;
 /// Encoded dirty regions held while evicted from cache; bounded so persistent write failures
 /// cannot grow memory without limit.
 const MAX_EVICTED_REGIONS: usize = 256;
+/// Encoded regions kept across a source/dimension/map switch when the flush before the switch
+/// failed; bounded for the same reason as evicted regions.
+const MAX_ORPHANED_WRITES: usize = 256;
 /// Minimum delay between automatic flushes.
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(3);
+
+/// A region that belonged to an earlier identity and still has to be written to its own paths.
+struct OrphanWrite {
+    source: String,
+    dim_folder: String,
+    map_id: String,
+    key: RegionKey,
+    bytes: Vec<u8>,
+}
 
 pub fn config_path(path: &str) -> Option<ConfigPath> {
     ConfigPath::new(path).ok()
@@ -46,6 +58,32 @@ pub fn delete_file(host: &dyn ClientHost, path: &str) -> bool {
         return false;
     };
     matches!(host.data_files().delete(&p), Ok(()))
+}
+
+fn file_exists(host: &dyn ClientHost, path: &str) -> bool {
+    config_path(path)
+        .and_then(|p| host.data_files().stat(&p).ok())
+        .flatten()
+        .is_some()
+}
+
+/// First free `<path>.corrupt[N]` name, so repeated corruption never overwrites earlier backups.
+pub fn unique_backup_path(host: &dyn ClientHost, path: &str) -> String {
+    let base = format!("{path}.corrupt");
+    if !file_exists(host, &base) {
+        return base;
+    }
+    for n in 1..1000 {
+        let candidate = format!("{base}.{n}");
+        if !file_exists(host, &candidate) {
+            return candidate;
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("{base}.{stamp}")
 }
 
 /// List a folder's entry names (all pages).
@@ -135,6 +173,9 @@ pub struct MapStore {
     /// Encoded regions evicted while dirty, written on the next flush instead of blocking the
     /// frame that evicted them.
     evicted: VecDeque<(RegionKey, Vec<u8>)>,
+    /// Regions from a previous identity that could not be flushed before switching; retried
+    /// later against their original paths.
+    orphaned: VecDeque<OrphanWrite>,
     /// Regions already reported corrupt this session so read-only reloads do not spam backups.
     corrupt: HashSet<RegionKey>,
     /// Monotonic counter incremented whenever a region is evicted from RAM.
@@ -160,6 +201,7 @@ impl MapStore {
             write_seq: 0,
             write_epoch: 0,
             evicted: VecDeque::new(),
+            orphaned: VecDeque::new(),
             corrupt: HashSet::new(),
             evict_epoch: 0,
         }
@@ -182,6 +224,7 @@ impl MapStore {
         if self.source == source && self.dim_folder == dim_folder && self.map_id == map_id {
             return;
         }
+        self.retain_unsaved_for_switch();
         self.source = source.to_owned();
         self.dim_folder = dim_folder.to_owned();
         self.map_id = map_id.to_owned();
@@ -195,6 +238,48 @@ impl MapStore {
         self.write_epoch = self.write_epoch.wrapping_add(1);
         self.evicted.clear();
         self.corrupt.clear();
+    }
+
+    /// Move dirty and evicted regions into the orphan queue with the current identity before
+    /// the store switches to another source/dimension/map, so a failed flush never loses tiles.
+    fn retain_unsaved_for_switch(&mut self) {
+        if self.dirty.is_empty() && self.evicted.is_empty() {
+            return;
+        }
+        let mut pending: Vec<(RegionKey, Vec<u8>)> = Vec::new();
+        let mut keys: Vec<RegionKey> = self.dirty.drain().collect();
+        keys.sort();
+        for key in keys {
+            if let Some(region) = self.regions.get_mut(&key)
+                && !region.is_empty()
+            {
+                let bytes = region.encode();
+                pending.push((key, bytes));
+            }
+        }
+        pending.extend(self.evicted.drain(..));
+        for (key, bytes) in pending {
+            self.push_orphaned(OrphanWrite {
+                source: self.source.clone(),
+                dim_folder: self.dim_folder.clone(),
+                map_id: self.map_id.clone(),
+                key,
+                bytes,
+            });
+        }
+    }
+
+    fn push_orphaned(&mut self, entry: OrphanWrite) {
+        self.orphaned.push_back(entry);
+        while self.orphaned.len() > MAX_ORPHANED_WRITES {
+            let Some(dropped) = self.orphaned.pop_front() else {
+                break;
+            };
+            eprintln!(
+                "wayfinder: dropping unsaved region layer {} ({}, {}) of {} after write failures",
+                dropped.key.layer, dropped.key.x, dropped.key.z, dropped.source
+            );
+        }
     }
 
     pub fn write_seq(&self) -> u64 {
@@ -321,7 +406,7 @@ impl MapStore {
                         eprintln!(
                             "wayfinder: corrupt region {path}: {e}; backing up before resetting"
                         );
-                        let backup_path = format!("{path}.corrupt");
+                        let backup_path = unique_backup_path(host, &path);
                         match write_bytes(host, &backup_path, &bytes) {
                             Ok(()) => {
                                 let msg = crate::i18n::tr_args(
@@ -567,7 +652,7 @@ impl MapStore {
 
     /// Whether an automatic flush is due.
     pub fn autosave_due(&self, now: Instant) -> bool {
-        (!self.dirty.is_empty() || !self.evicted.is_empty())
+        (!self.dirty.is_empty() || !self.evicted.is_empty() || !self.orphaned.is_empty())
             && self
                 .last_flush
                 .map(|t| now.duration_since(t) >= AUTOSAVE_INTERVAL)
@@ -575,14 +660,22 @@ impl MapStore {
     }
 
     fn write_encoded(&mut self, host: &dyn ClientHost, key: RegionKey, bytes: &[u8]) -> bool {
-        let path = paths::region_path(
-            &self.source,
-            &self.dim_folder,
-            &self.map_id,
-            key.layer,
-            key.x,
-            key.z,
-        );
+        let source = self.source.clone();
+        let dim_folder = self.dim_folder.clone();
+        let map_id = self.map_id.clone();
+        self.write_encoded_to(host, &source, &dim_folder, &map_id, key, bytes)
+    }
+
+    fn write_encoded_to(
+        &mut self,
+        host: &dyn ClientHost,
+        source: &str,
+        dim_folder: &str,
+        map_id: &str,
+        key: RegionKey,
+        bytes: &[u8],
+    ) -> bool {
+        let path = paths::region_path(source, dim_folder, map_id, key.layer, key.x, key.z);
         match write_bytes(host, &path, bytes) {
             Ok(()) => true,
             Err(e) => {
@@ -627,13 +720,40 @@ impl MapStore {
         batch: usize,
         budget: Duration,
     ) -> usize {
-        if self.source.is_empty() || (self.dirty.is_empty() && self.evicted.is_empty()) {
+        if self.dirty.is_empty() && self.evicted.is_empty() && self.orphaned.is_empty() {
             return 0;
         }
         self.last_flush = Some(Instant::now());
         let started = Instant::now();
         let batch = batch.max(1);
         let mut written = 0;
+        // Retry regions left over from an earlier identity first.
+        let mut orphan_tries = self.orphaned.len();
+        while written < batch && orphan_tries > 0 {
+            if written > 0 && started.elapsed() >= budget {
+                return written;
+            }
+            orphan_tries -= 1;
+            let Some(entry) = self.orphaned.pop_front() else {
+                break;
+            };
+            let ok = self.write_encoded_to(
+                host,
+                &entry.source,
+                &entry.dim_folder,
+                &entry.map_id,
+                entry.key,
+                &entry.bytes,
+            );
+            if ok {
+                written += 1;
+            } else {
+                self.orphaned.push_back(entry);
+            }
+        }
+        if written >= batch {
+            return written;
+        }
         let mut evicted_tries = self.evicted.len();
         while written < batch && evicted_tries > 0 {
             if written > 0 && started.elapsed() >= budget {
@@ -681,6 +801,24 @@ impl MapStore {
     /// Flush everything (used on level unload and the autosave pass). Returns true when all dirty
     /// regions were written.
     pub fn flush_all(&mut self, host: &dyn ClientHost) -> bool {
+        let mut remaining_orphans = self.orphaned.len();
+        while remaining_orphans > 0 {
+            remaining_orphans -= 1;
+            let Some(entry) = self.orphaned.pop_front() else {
+                break;
+            };
+            let ok = self.write_encoded_to(
+                host,
+                &entry.source,
+                &entry.dim_folder,
+                &entry.map_id,
+                entry.key,
+                &entry.bytes,
+            );
+            if !ok {
+                self.orphaned.push_back(entry);
+            }
+        }
         let mut remaining_evicted = self.evicted.len();
         while remaining_evicted > 0 {
             remaining_evicted -= 1;
@@ -700,11 +838,12 @@ impl MapStore {
                 self.absent.remove(&key);
             }
         }
-        self.dirty.is_empty() && self.evicted.is_empty()
+        self.dirty.is_empty() && self.evicted.is_empty() && self.orphaned.is_empty()
     }
 
     /// Forget the open map (after flushing) without dropping the cache size setting.
     pub fn reset(&mut self) {
+        self.retain_unsaved_for_switch();
         self.source.clear();
         self.dim_folder.clear();
         self.map_id.clear();
@@ -767,5 +906,28 @@ mod tests {
         // Inverted rect produces max_rx < min_rx so preload_rect_with_budget exits early.
         let r = region_range([512, 0, 0, 512]);
         assert!(r[1] < r[0]);
+    }
+
+    #[test]
+    fn configure_keeps_unsaved_regions_as_orphans() {
+        let mut store = MapStore::new();
+        store.configure("src_a", "overworld", "default");
+        let key = RegionKey::new(0, 1, 2);
+        let mut data = RegionData::new();
+        data.set_tile(0, Tile::new());
+        store.regions.insert(key, data);
+        store.dirty.insert(key);
+        store.configure("src_b", "the_nether", "default");
+        assert!(store.dirty.is_empty());
+        assert!(store.regions.is_empty());
+        assert_eq!(store.orphaned.len(), 1);
+        assert_eq!(store.orphaned[0].source, "src_a");
+        assert_eq!(store.orphaned[0].key, key);
+        assert!(!store.orphaned[0].bytes.is_empty());
+
+        // A reset after a failed flush keeps the orphan queue for a later retry.
+        store.reset();
+        assert_eq!(store.orphaned.len(), 1);
+        assert!(store.source.is_empty());
     }
 }

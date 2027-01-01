@@ -109,12 +109,14 @@ pub(super) fn cycle_set(host: &dyn ClientHost, st: &mut AtlasState, delta: i32) 
     st.waypoint_ui.selected = None;
     st.waypoint_ui.editing = None;
     st.waypoint_ui.delete_armed = None;
+    st.waypoint_ui.set_delete_armed = false;
     st.waypoint_ui.scroll = 0.0;
     st.waypoint_ui.select_all = false;
     st.waypoint_ui.cursor = 0;
     st.mark_pins_dirty();
     let name = st.pin_archive.active_group.clone();
-    let msg = crate::i18n::tr_args(host, "wayfinder.msg.set_switched", "Group: {0}", &[&name]);
+    let shown = crate::ui::display_group_name(host, &name);
+    let msg = crate::i18n::tr_args(host, "wayfinder.msg.set_switched", "Group: {0}", &[&shown]);
     st.waypoint_ui.set_message(msg);
 }
 
@@ -153,7 +155,10 @@ pub fn draw(
     if !st.dimension.is_empty() {
         let dim_label = identity::dimension_label_tr(host, &st.dimension);
         let badge = if !st.dim_config.map_name().is_empty() {
-            format!("{dim_label} · {}", st.dim_config.map_name())
+            format!(
+                "{dim_label} · {}",
+                crate::ui::display_map_name(host, st.dim_config.map_id(), st.dim_config.map_name())
+            )
         } else {
             dim_label
         };
@@ -217,7 +222,7 @@ pub fn draw(
         let ty = set_field_rect[1] + ((set_field_rect[3] - 8.0) * 0.5).max(1.0);
         text_centered(
             draw,
-            &st.pin_archive.active_group,
+            &crate::ui::display_group_name(host, &st.pin_archive.active_group),
             center_x,
             ty,
             0xFFFF_D060,

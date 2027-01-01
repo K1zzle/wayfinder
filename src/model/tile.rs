@@ -269,31 +269,43 @@ impl Tile {
     /// + sparse stacked overlay table.
     pub fn encode_v4(&self) -> Vec<u8> {
         let base_len = TILE_CELLS * CELL_BYTES;
-        let extra_bytes: usize = self
+        // Normalize to what `decode_v4` accepts: exactly TILE_CELLS cells, no empty overlay
+        // lists and no invalid overlay kinds.
+        let overlay_entries: Vec<(u8, Vec<OverlayLayer>)> = self
             .extra_overlays
-            .values()
-            .take(TILE_CELLS)
-            .map(|layers| 2 + layers.len().min(MAX_STACKED_OVERLAYS) * 5)
-            .sum();
+            .iter()
+            .filter_map(|(&cell_idx, layers)| {
+                let valid: Vec<OverlayLayer> = layers
+                    .iter()
+                    .filter(|l| l.kind != OVERLAY_NONE && l.kind <= OVERLAY_TINTED_GLASS)
+                    .take(MAX_STACKED_OVERLAYS)
+                    .map(|l| OverlayLayer {
+                        light: l.light.min(15),
+                        ..*l
+                    })
+                    .collect();
+                (!valid.is_empty()).then_some((cell_idx, valid))
+            })
+            .collect();
+        let extra_bytes: usize = overlay_entries.iter().map(|(_, l)| 2 + l.len() * 5).sum();
         let mut out = Vec::with_capacity(base_len + 7 + extra_bytes);
         let mut buf = [0u8; CELL_BYTES];
-        for cell in &self.cells {
+        for idx in 0..TILE_CELLS {
+            let cell = self.cells.get(idx).copied().unwrap_or_default();
             cell.encode(&mut buf);
             out.extend_from_slice(&buf);
         }
         out.extend_from_slice(&self.written_cave_start.to_le_bytes());
         out.push(self.written_cave_depth);
-        let count = self.extra_overlays.len().min(TILE_CELLS) as u16;
-        out.extend_from_slice(&count.to_le_bytes());
-        for (&cell_idx, layers) in self.extra_overlays.iter().take(TILE_CELLS) {
-            out.push(cell_idx);
-            let n = layers.len().min(MAX_STACKED_OVERLAYS) as u8;
-            out.push(n);
-            for l in layers.iter().take(MAX_STACKED_OVERLAYS) {
+        out.extend_from_slice(&(overlay_entries.len() as u16).to_le_bytes());
+        for (cell_idx, layers) in &overlay_entries {
+            out.push(*cell_idx);
+            out.push(layers.len() as u8);
+            for l in layers {
                 out.extend_from_slice(&l.state.to_le_bytes());
                 out.push(l.kind);
                 out.push(l.depth);
-                out.push(l.light.min(15));
+                out.push(l.light);
             }
         }
         out
@@ -487,5 +499,37 @@ mod tests {
         assert!(tile.get_extra_overlays(5).is_none());
         tile.set_extra_overlays(TILE_CELLS + 10, Vec::new());
         assert!(tile.get_extra_overlays(TILE_CELLS + 10).is_none());
+    }
+
+    #[test]
+    fn encode_v4_normalizes_inputs_decode_v4_accepts() {
+        let mut tile = Tile::new();
+        tile.extra_overlays.insert(5, Vec::new());
+        tile.extra_overlays.insert(
+            7,
+            vec![OverlayLayer {
+                state: 1,
+                kind: OVERLAY_NONE,
+                depth: 2,
+                light: 20,
+            }],
+        );
+        tile.extra_overlays.insert(
+            9,
+            vec![OverlayLayer {
+                state: 2,
+                kind: OVERLAY_WATER,
+                depth: 3,
+                light: 20,
+            }],
+        );
+        tile.cells.truncate(10);
+        let bytes = tile.encode_v4();
+        let back = Tile::decode_v4(&bytes).expect("encoded v4 tile must decode");
+        assert_eq!(back.cells.len(), TILE_CELLS);
+        assert_eq!(back.extra_overlays.len(), 1);
+        assert_eq!(back.get_extra_overlays(9).unwrap()[0].light, 15);
+        assert!(back.get_extra_overlays(5).is_none());
+        assert!(back.get_extra_overlays(7).is_none());
     }
 }

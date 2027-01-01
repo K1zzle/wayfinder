@@ -308,6 +308,8 @@ impl AtlasState {
         self.last_minimap_preload = None;
         self.map_bake.clear();
         self.minimap_bake.clear();
+        self.export_bake.clear();
+        self.export_store.reset();
         self.far_terrain.clear();
         self.far_map_ready = false;
         self.far_minimap_ready = false;
@@ -484,7 +486,8 @@ impl AtlasState {
             );
             let band_top = hi.clamp(self.capture.min_y, max_top);
             let bottom = band_top
-                .saturating_sub(depth as i32)
+                .saturating_add(1)
+                .saturating_sub(depth.max(1) as i32)
                 .max(self.capture.min_y);
             Some(CaveShade {
                 bottom,

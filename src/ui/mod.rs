@@ -141,9 +141,19 @@ impl Default for MapViewState {
 pub struct ContextMenu {
     pub screen_pos: [f32; 2],
     pub world_block: [i32; 2],
-    pub waypoint_target: Option<(String, usize)>,
+    pub waypoint_target: Option<PinTarget>,
     pub items: Vec<ContextItem>,
     pub delete_armed: bool,
+}
+
+/// Identifies the pin under the cursor: its group title and index in the owning archive.
+/// `paired` marks a pin from the paired dimension (scaled onto the live map) rather than the
+/// live archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinTarget {
+    pub set: String,
+    pub index: usize,
+    pub paired: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,6 +311,9 @@ pub struct WaypointUi {
     /// Caret position (in chars) and blink anchor for active text editing in the waypoint UI.
     pub cursor: usize,
     pub cursor_blink_at: Option<Instant>,
+    /// Swallows synthesized characters from the key that just opened the editor:
+    /// 0 = off, 1 = armed (no character swallowed yet), 2 = swallowed at least one while held.
+    pub swallow_chars: u8,
 }
 
 impl WaypointUi {
@@ -313,6 +326,7 @@ impl WaypointUi {
         self.set_delete_armed = false;
         self.cursor = 0;
         self.cursor_blink_at = None;
+        self.swallow_chars = 0;
     }
 
     pub fn set_message(&mut self, text: impl Into<String>) {
@@ -1166,11 +1180,45 @@ pub fn translate(host: &dyn ClientHost, key: &str, fallback: &str) -> String {
     crate::i18n::tr(host, key, fallback)
 }
 
-/// Whether a screen key press matches a registered mod keybinding (or its fallback when unbound).
-pub fn matches_mod_key(host: &dyn ClientHost, id: &str, key: &str, fallback: &str) -> bool {
+/// Whether a screen key press matches a registered mod keybinding. Unbound mappings do not
+/// match; modifiers are compared like the game's `KeyMapping.matches` (a mapping bound without
+/// modifiers wants none of shift/control/alt/super held).
+pub fn matches_mod_key(
+    host: &dyn ClientHost,
+    id: &str,
+    key: &str,
+    modifiers: u32,
+    fallback: &str,
+) -> bool {
     match host.mod_key(crate::MOD_ID, id) {
-        Some((bound, _)) if !bound.is_empty() && bound != "key.keyboard.unknown" => bound == key,
-        _ => key == fallback,
+        Some((bound, required)) => {
+            if bound.is_empty() || bound == "key.keyboard.unknown" {
+                return false;
+            }
+            bound == key && (modifiers & 0xF) == (required.bits & 0xF)
+        }
+        None => key == fallback && (modifiers & 0xF) == 0,
+    }
+}
+
+/// Display name of a chart, translating the untouched default name instead of showing the
+/// stored English fallback in other languages.
+pub fn display_map_name(host: &dyn ClientHost, id: &str, name: &str) -> String {
+    if name.is_empty()
+        || (id == crate::model::selection::DEFAULT_MAP_ID && name.eq_ignore_ascii_case("Default"))
+    {
+        translate(host, "wayfinder.ui.default_map", "Default")
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Display name of a pin group; the model's default group name is localized on display.
+pub fn display_group_name(host: &dyn ClientHost, title: &str) -> String {
+    if title == "Default" {
+        translate(host, "wayfinder.ui.default_set", "Default")
+    } else {
+        title.to_owned()
     }
 }
 
