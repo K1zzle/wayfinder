@@ -1,0 +1,14 @@
+# Build artifacts
+/target/
+
+# SDK cache
+/.horizon/
+
+# Runtime mod data
+/data/
+
+# Editor / OS
+.DS_Store
+*.swp
+*.swo
+*~
