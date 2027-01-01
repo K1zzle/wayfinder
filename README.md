@@ -65,6 +65,9 @@ All saved data lives inside the mod's `data_files()` directory:
   preferences.
 - `worlds/<source>/<dimension>/maps/<chart>/r.<x>.<z>.wfd` — compressed surface region files
   (and `caves/<stratum>/r.<x>.<z>.wfd` for 32-block underground strata).
+- `worlds/<source>/source.json` — singleplayer world fingerprint; a deleted-and-recreated world
+  that reuses the same save folder name gets a fresh archive under `worlds/<source>/__g<N>/`
+  instead of merging with the old world's tiles.
 - `pins/<source>/<chart>/<dimension>.json` — schema v2 pin groups using hex RGB tints.
 
 PNG exports are written atomically to `screenshots/wayfinder_chart_<id>_<timestamp>.png`.
